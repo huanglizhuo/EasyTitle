@@ -1,10 +1,10 @@
 //! Speech recognition stage: ffmpeg audio extraction + crispasr CLI + disk cache.
 //!
-//! Progress is reported on 0..=1 (extraction ~0.05, recognition 0.15..0.9,
-//! done 1.0). Cancellation is checked between stages and by polling each
-//! running child every 50 ms (the child is killed on cancel). Child stdout is
-//! discarded and stderr is captured to a file, so no pipe can ever fill up and
-//! chatty child output never spams the app log.
+//! Progress is reported on 0..=1 (extraction 0.05 with elapsed-time updates,
+//! recognition 0.15..0.9, done 1.0). Cancellation is checked between stages and
+//! by polling each running child every 50 ms (the child is killed on cancel).
+//! Child stdout and stderr are captured to plain files and read incrementally,
+//! so no pipe can fill up and recognition progress reaches the UI in real time.
 
 use std::{
     ffi::{OsStr, OsString},
@@ -15,7 +15,7 @@ use std::{
     process::{Child, Command, ExitStatus, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     thread,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -30,6 +30,8 @@ const CACHE_VERSION: &str = "asr-cache-v1/cohere_v2";
 const POLL_MS: u64 = 50;
 /// Bytes of captured stderr to include in error messages.
 const STDERR_TAIL: u64 = 4096;
+const ASR_PROGRESS_START: f32 = 0.15;
+const ASR_PROGRESS_END: f32 = 0.88;
 
 /// Cached-file identity: canonical path plus size and mtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,6 +101,8 @@ pub fn prepare_audio(
         "ffmpeg",
         "音频提取",
         cancel,
+        Some(ProgressSpec::elapsed("提取音频", 0.05)),
+        report,
     )?;
     check_cancel(cancel)?;
     Ok(PreparedAudio::Wav {
@@ -128,7 +132,7 @@ pub fn recognize_prepared(
 
     check_cancel(cancel)?;
     let prefix = tmp.path().join("asr");
-    report("语音识别中", 0.15);
+    report("语音识别中", ASR_PROGRESS_START);
     run_logged(
         &crate::resolve_bin("crispasr"),
         asr_args(model, &job.source, &wav, &prefix),
@@ -136,6 +140,8 @@ pub fn recognize_prepared(
         "crispasr",
         "语音识别",
         cancel,
+        Some(ProgressSpec::recognition(wav_duration_secs(&wav))),
+        report,
     )?;
 
     // Read the produced JSON and cache it before anything else can fail, so a
@@ -203,6 +209,7 @@ fn asr_args(model: &Path, lang: &str, wav: &Path, prefix: &Path) -> Vec<OsString
     vec![
         os("--backend"),
         os("cohere_v2"),
+        os("-pp"),
         os("-m"),
         os(model),
         os("-l"),
@@ -215,11 +222,11 @@ fn asr_args(model: &Path, lang: &str, wav: &Path, prefix: &Path) -> Vec<OsString
     ]
 }
 
-/// Run `program`, capturing stderr to `<dir>/<tag>.stderr`.
+/// Run `program`, capturing stdout/stderr to `<dir>/<tag>.{stdout,stderr}`.
 ///
-/// The child's stdin/stdout are null and its stderr is a plain file, so no
-/// pipes exist and the child can never block on a full one. The child is
-/// polled every `POLL_MS`; on cancel it is killed and reaped.
+/// Both outputs are plain files, so no pipes exist and the child can never
+/// block on a full one. The child is polled every `POLL_MS`; on cancel it is
+/// killed and reaped. `progress` incrementally consumes the captured output.
 fn run_logged(
     program: &Path,
     args: Vec<OsString>,
@@ -227,18 +234,28 @@ fn run_logged(
     tag: &str,
     stage: &str,
     cancel: &AtomicBool,
+    progress: Option<ProgressSpec<'_>>,
+    report: &Report<'_>,
 ) -> Result<()> {
+    let out_path = dir.join(format!("{tag}.stdout"));
+    let out_file = fs::File::create(&out_path)
+        .with_context(|| format!("无法创建日志文件 {}", out_path.display()))?;
     let err_path = dir.join(format!("{tag}.stderr"));
     let err_file = fs::File::create(&err_path)
         .with_context(|| format!("无法创建日志文件 {}", err_path.display()))?;
     let mut child = Command::new(program)
         .args(&args)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::from(out_file))
         .stderr(Stdio::from(err_file))
         .spawn()
         .map_err(|e| anyhow!("无法启动{stage}（{}）: {e}", program.display()))?;
-    let status = wait_polling(&mut child, cancel, stage)?;
+    let mut live = progress.map(|spec| LiveProgress::new(spec, &out_path, &err_path));
+    let status = wait_polling(&mut child, cancel, stage, &mut |finished| {
+        if let Some(live) = live.as_mut() {
+            live.poll(finished, report);
+        }
+    })?;
     if !status.success() {
         let code = match status.code() {
             Some(c) => format!("退出码 {c}"),
@@ -250,19 +267,209 @@ fn run_logged(
 }
 
 /// Wait for the child while checking `cancel`; kills and reaps on cancel.
-fn wait_polling(child: &mut Child, cancel: &AtomicBool, stage: &str) -> Result<ExitStatus> {
+fn wait_polling(
+    child: &mut Child,
+    cancel: &AtomicBool,
+    stage: &str,
+    on_poll: &mut dyn FnMut(bool),
+) -> Result<ExitStatus> {
     loop {
         if cancel.load(Ordering::Relaxed) {
             let _ = child.kill();
             let _ = child.wait();
             bail!("已取消（{stage}）");
         }
+        on_poll(false);
         match child.try_wait() {
-            Ok(Some(status)) => return Ok(status),
+            Ok(Some(status)) => {
+                on_poll(true);
+                return Ok(status);
+            }
             Ok(None) => thread::sleep(Duration::from_millis(POLL_MS)),
             Err(e) => bail!("等待{stage}进程时出错: {e}"),
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum ProgressSpec<'a> {
+    Elapsed { label: &'a str, value: f32 },
+    Recognition { wav_duration_secs: Option<f64> },
+}
+
+impl<'a> ProgressSpec<'a> {
+    fn elapsed(label: &'a str, value: f32) -> Self {
+        Self::Elapsed { label, value }
+    }
+
+    fn recognition(wav_duration_secs: Option<f64>) -> Self {
+        Self::Recognition { wav_duration_secs }
+    }
+
+    fn label(&self) -> &str {
+        match self {
+            Self::Elapsed { label, .. } => label,
+            Self::Recognition { .. } => "语音识别中",
+        }
+    }
+
+    fn initial_value(&self) -> f32 {
+        match self {
+            Self::Elapsed { value, .. } => *value,
+            Self::Recognition { .. } => ASR_PROGRESS_START,
+        }
+    }
+}
+
+struct LiveProgress<'a> {
+    spec: ProgressSpec<'a>,
+    stdout: LogReader,
+    stderr: LogReader,
+    started: Instant,
+    last_elapsed: Instant,
+    current: f32,
+    saw_percent: bool,
+    saw_real: bool,
+}
+
+impl<'a> LiveProgress<'a> {
+    fn new(spec: ProgressSpec<'a>, stdout: &Path, stderr: &Path) -> Self {
+        let now = Instant::now();
+        Self {
+            current: spec.initial_value(),
+            spec,
+            stdout: LogReader::new(stdout),
+            stderr: LogReader::new(stderr),
+            started: now,
+            last_elapsed: now,
+            saw_percent: false,
+            saw_real: false,
+        }
+    }
+
+    fn poll(&mut self, finished: bool, report: &Report<'_>) {
+        let mut lines = self.stdout.read_lines(finished);
+        lines.extend(self.stderr.read_lines(finished));
+
+        if let ProgressSpec::Recognition { wav_duration_secs } = self.spec {
+            let percent = lines.iter().filter_map(|line| parse_percent(line)).last();
+            self.saw_percent |= percent.is_some();
+            let ratio = if self.saw_percent {
+                percent.map(|p| p / 100.0)
+            } else {
+                wav_duration_secs
+                    .filter(|duration| *duration > 0.0)
+                    .and_then(|duration| {
+                        lines
+                            .iter()
+                            .filter_map(|line| parse_timestamp_line(line))
+                            .reduce(f64::max)
+                            .map(|seconds| seconds / duration)
+                    })
+            };
+            if let Some(ratio) = ratio {
+                let first = !self.saw_real;
+                let next = self.current.max(asr_progress(ratio));
+                self.saw_real = true;
+                if first || next > self.current {
+                    self.current = next;
+                    report(self.spec.label(), next);
+                }
+            }
+        }
+
+        if !self.saw_real && self.last_elapsed.elapsed() >= Duration::from_secs(1) {
+            self.last_elapsed = Instant::now();
+            report(
+                &format!(
+                    "{}（已用 {}s）",
+                    self.spec.label(),
+                    self.started.elapsed().as_secs()
+                ),
+                self.current,
+            );
+        }
+    }
+}
+
+struct LogReader {
+    file: Option<fs::File>,
+    pending: Vec<u8>,
+}
+
+impl LogReader {
+    fn new(path: &Path) -> Self {
+        Self {
+            file: fs::File::open(path).ok(),
+            pending: Vec::new(),
+        }
+    }
+
+    fn read_lines(&mut self, finished: bool) -> Vec<String> {
+        if let Some(file) = self.file.as_mut() {
+            let _ = file.read_to_end(&mut self.pending);
+        }
+        let mut lines = Vec::new();
+        while let Some(end) = self.pending.iter().position(|b| matches!(b, b'\n' | b'\r')) {
+            let line = self.pending.drain(..end).collect::<Vec<_>>();
+            self.pending.remove(0);
+            lines.push(String::from_utf8_lossy(&line).into_owned());
+        }
+        if finished && !self.pending.is_empty() {
+            lines.push(String::from_utf8_lossy(&self.pending).into_owned());
+            self.pending.clear();
+        }
+        lines
+    }
+}
+
+fn parse_percent(line: &str) -> Option<f64> {
+    let lower = line.to_ascii_lowercase();
+    let start = lower.find("progress")? + "progress".len();
+    let rest = line[start..].trim_start().strip_prefix('=')?.trim_start();
+    let end = rest.find('%')?;
+    rest[..end]
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|percent| percent.is_finite())
+}
+
+fn parse_timestamp_line(line: &str) -> Option<f64> {
+    let (start, end) = line.split_once("-->")?;
+    if !start.trim_start().starts_with('[') {
+        return None;
+    }
+    parse_timestamp(end.split(']').next()?.trim())
+}
+
+fn parse_timestamp(timestamp: &str) -> Option<f64> {
+    let mut parts = timestamp.split(':');
+    let hours = parts.next()?.parse::<u64>().ok()?;
+    let minutes = parts.next()?.parse::<u64>().ok()?;
+    let seconds = parts.next()?.parse::<f64>().ok()?;
+    if parts.next().is_some()
+        || minutes >= 60
+        || !seconds.is_finite()
+        || !(0.0..60.0).contains(&seconds)
+    {
+        return None;
+    }
+    Some(hours as f64 * 3600.0 + minutes as f64 * 60.0 + seconds)
+}
+
+fn wav_duration_secs(wav: &Path) -> Option<f64> {
+    fs::metadata(wav)
+        .ok()
+        .map(|metadata| wav_duration_for_size(metadata.len()))
+}
+
+fn wav_duration_for_size(bytes: u64) -> f64 {
+    bytes.saturating_sub(44) as f64 / 32_000.0
+}
+
+fn asr_progress(ratio: f64) -> f32 {
+    ASR_PROGRESS_START + (ASR_PROGRESS_END - ASR_PROGRESS_START) * ratio.clamp(0.0, 1.0) as f32
 }
 
 /// The last `STDERR_TAIL` bytes of a captured stderr file, ready to append to
@@ -396,8 +603,7 @@ fn list_dir(dir: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
-    use std::time::Instant;
+    use std::sync::{Arc, Mutex};
 
     fn fid(path: &str, size: u64, mtime_secs: u64) -> FileId {
         FileId {
@@ -526,6 +732,7 @@ mod tests {
             [
                 "--backend",
                 "cohere_v2",
+                "-pp",
                 "-m",
                 "/m/模型.bin",
                 "-l",
@@ -543,6 +750,150 @@ mod tests {
     }
 
     #[test]
+    fn parses_crispasr_percent_progress() {
+        assert_eq!(parse_percent("progress = 0%"), Some(0.0));
+        assert_eq!(parse_percent("whisper: progress =  42.5%"), Some(42.5));
+        assert_eq!(parse_percent("PROGRESS = 100%"), Some(100.0));
+        assert_eq!(parse_percent("progress = -5%"), Some(-5.0));
+        assert_eq!(parse_percent("progress 50%"), None);
+        assert_eq!(parse_percent("progress = NaN%"), None);
+        assert_eq!(parse_percent("unrelated 50%"), None);
+    }
+
+    #[test]
+    fn parses_transcript_timestamp_lines() {
+        assert_eq!(
+            parse_timestamp_line("[00:00:01.000 --> 01:02:03.250] text"),
+            Some(3723.25)
+        );
+        assert_eq!(
+            parse_timestamp_line("  [00:00:00.000 --> 00:00:00.500]"),
+            Some(0.5)
+        );
+        assert_eq!(parse_timestamp_line("00:00:00.000 --> 00:00:01.000"), None);
+        assert_eq!(
+            parse_timestamp_line("[00:00:00.000 --> 00:00:60.000]"),
+            None
+        );
+        assert_eq!(parse_timestamp_line("[00:00:00.000 --> invalid]"), None);
+    }
+
+    #[test]
+    fn wav_duration_uses_pcm_payload_size() {
+        assert_eq!(wav_duration_for_size(0), 0.0);
+        assert_eq!(wav_duration_for_size(44), 0.0);
+        assert_eq!(wav_duration_for_size(16_044), 0.5);
+        assert_eq!(wav_duration_for_size(32_044), 1.0);
+        assert_eq!(wav_duration_for_size(3_200_044), 100.0);
+
+        let dir = tempdir().unwrap();
+        let wav = dir.path().join("audio.wav");
+        fs::write(&wav, vec![0; 32_044]).unwrap();
+        assert_eq!(wav_duration_secs(&wav), Some(1.0));
+    }
+
+    #[test]
+    fn recognition_progress_is_linear_and_clamped() {
+        assert_eq!(asr_progress(0.0), ASR_PROGRESS_START);
+        assert_eq!(asr_progress(0.5), 0.515);
+        assert_eq!(asr_progress(1.0), ASR_PROGRESS_END);
+        assert_eq!(asr_progress(-1.0), ASR_PROGRESS_START);
+        assert_eq!(asr_progress(2.0), ASR_PROGRESS_END);
+    }
+
+    #[test]
+    fn live_progress_reports_elapsed_time_without_output() {
+        let dir = tempdir().unwrap();
+        let out = dir.path().join("out");
+        let err = dir.path().join("err");
+        fs::write(&out, b"").unwrap();
+        fs::write(&err, b"").unwrap();
+        let reports = Arc::new(Mutex::new(Vec::new()));
+        let sink = reports.clone();
+        let report = move |text: &str, progress: f32| {
+            sink.lock().unwrap().push((text.to_string(), progress));
+        };
+        let mut live = LiveProgress::new(ProgressSpec::elapsed("提取音频", 0.05), &out, &err);
+        live.started = Instant::now() - Duration::from_secs(5);
+        live.last_elapsed = live.started;
+        live.poll(false, &report);
+
+        let reports = reports.lock().unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].0, "提取音频（已用 5s）");
+        assert_eq!(reports[0].1, 0.05);
+    }
+
+    #[test]
+    fn run_logged_collects_percent_progress_and_never_regresses() {
+        let dir = tempdir().unwrap();
+        let cancel = AtomicBool::new(false);
+        let reports = Arc::new(Mutex::new(Vec::new()));
+        let sink = reports.clone();
+        let report = move |text: &str, progress: f32| {
+            sink.lock().unwrap().push((text.to_string(), progress));
+        };
+        run_logged(
+            Path::new("/bin/sh"),
+            vec![
+                os("-c"),
+                os("printf 'progress = 25%%\\n' >&2; printf '%s\\n' '[00:00:00.000 --> 00:00:04.000]'; sleep 0.1; printf 'progress = 10%%\\nprogress = 50%%\\n' >&2"),
+            ],
+            dir.path(),
+            "percent",
+            "测试",
+            &cancel,
+            Some(ProgressSpec::recognition(Some(4.0))),
+            &report,
+        )
+        .unwrap();
+
+        let reports = reports.lock().unwrap();
+        let values = reports.iter().map(|(_, p)| *p).collect::<Vec<_>>();
+        assert!(!values.is_empty());
+        assert!(values.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert!(
+            values
+                .iter()
+                .all(|p| (ASR_PROGRESS_START..=ASR_PROGRESS_END).contains(p))
+        );
+        assert!((values.last().unwrap() - asr_progress(0.5)).abs() < f32::EPSILON);
+        assert!(!values.contains(&ASR_PROGRESS_END));
+    }
+
+    #[test]
+    fn run_logged_falls_back_to_stdout_timestamps() {
+        let dir = tempdir().unwrap();
+        let cancel = AtomicBool::new(false);
+        let reports = Arc::new(Mutex::new(Vec::new()));
+        let sink = reports.clone();
+        let report = move |text: &str, progress: f32| {
+            sink.lock().unwrap().push((text.to_string(), progress));
+        };
+        run_logged(
+            Path::new("/bin/sh"),
+            vec![
+                os("-c"),
+                os("printf '%s\\n' '[00:00:00.000 --> 00:00:01.000]'; sleep 0.1; printf '%s\\n' '[00:00:01.000 --> 00:00:02.000]'"),
+            ],
+            dir.path(),
+            "timestamps",
+            "测试",
+            &cancel,
+            Some(ProgressSpec::recognition(Some(4.0))),
+            &report,
+        )
+        .unwrap();
+
+        let reports = reports.lock().unwrap();
+        let values = reports.iter().map(|(_, p)| *p).collect::<Vec<_>>();
+        assert!(!values.is_empty());
+        assert!(values.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert!((values.last().unwrap() - asr_progress(0.5)).abs() < f32::EPSILON);
+        assert!(reports.iter().all(|(text, _)| text == "语音识别中"));
+    }
+
+    #[test]
     fn run_logged_reports_missing_binary() {
         let dir = tempdir().unwrap();
         let cancel = AtomicBool::new(false);
@@ -553,6 +904,8 @@ mod tests {
             "t",
             "测试",
             &cancel,
+            None,
+            &|_, _| {},
         )
         .unwrap_err();
         assert!(err.to_string().contains("无法启动"), "{err}");
@@ -569,6 +922,8 @@ mod tests {
             "t1",
             "测试",
             &cancel,
+            None,
+            &|_, _| {},
         )
         .unwrap();
         let err = run_logged(
@@ -578,6 +933,8 @@ mod tests {
             "t2",
             "测试",
             &cancel,
+            None,
+            &|_, _| {},
         )
         .unwrap_err();
         let msg = err.to_string();
@@ -601,6 +958,8 @@ mod tests {
             "t",
             "长任务",
             &cancel,
+            None,
+            &|_, _| {},
         )
         .unwrap_err();
         assert!(err.to_string().contains("已取消"), "{err}");
