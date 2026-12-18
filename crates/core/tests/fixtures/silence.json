@@ -1,0 +1,17 @@
+{
+  "crispasr": {
+    "backend": "cohere_v2",
+    "model":   "cohere-transcribe-2-q8_0.gguf",
+    "language":"auto"
+  },
+  "transcription": [
+    {
+      "timestamps": { "from": "00:00:00,000", "to": "00:00:08,000" },
+      "offsets":    { "from": 0, "to": 8000 },
+      "text":       "",
+      "tokens": [
+        { "text": "▁", "p": 0.999542, "t0": -1, "t1": -1, "offsets": { "from": -10, "to": -10 } }
+      ]
+    }
+  ]
+}

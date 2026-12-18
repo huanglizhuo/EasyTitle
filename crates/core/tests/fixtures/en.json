@@ -1,0 +1,62 @@
+{
+  "crispasr": {
+    "backend": "cohere_v2",
+    "model":   "cohere-transcribe-2-q8_0.gguf",
+    "language":"en"
+  },
+  "transcription": [
+    {
+      "timestamps": { "from": "00:00:00,020", "to": "00:00:06,320" },
+      "offsets":    { "from": 20, "to": 6320 },
+      "text":       "Welcome to the mountains. Today, we are going to explore a beautiful lake. Please remember to bring some water.",
+      "words": [
+        { "text": "Welcome", "t0": 2, "t1": 40, "offsets": { "from": 20, "to": 400 } },
+        { "text": "to", "t0": 40, "t1": 52, "offsets": { "from": 400, "to": 520 } },
+        { "text": "the", "t0": 52, "t1": 63, "offsets": { "from": 520, "to": 630 } },
+        { "text": "mountains.", "t0": 63, "t1": 130, "offsets": { "from": 630, "to": 1300 } },
+        { "text": "Today,", "t0": 151, "t1": 201, "offsets": { "from": 1510, "to": 2010 } },
+        { "text": "we", "t0": 221, "t1": 234, "offsets": { "from": 2210, "to": 2340 } },
+        { "text": "are", "t0": 234, "t1": 242, "offsets": { "from": 2340, "to": 2420 } },
+        { "text": "going", "t0": 242, "t1": 277, "offsets": { "from": 2420, "to": 2770 } },
+        { "text": "to", "t0": 277, "t1": 294, "offsets": { "from": 2770, "to": 2940 } },
+        { "text": "explore", "t0": 294, "t1": 341, "offsets": { "from": 2940, "to": 3410 } },
+        { "text": "a", "t0": 341, "t1": 348, "offsets": { "from": 3410, "to": 3480 } },
+        { "text": "beautiful", "t0": 348, "t1": 398, "offsets": { "from": 3480, "to": 3980 } },
+        { "text": "lake.", "t0": 398, "t1": 437, "offsets": { "from": 3980, "to": 4370 } },
+        { "text": "Please", "t0": 457, "t1": 489, "offsets": { "from": 4570, "to": 4890 } },
+        { "text": "remember", "t0": 489, "t1": 532, "offsets": { "from": 4890, "to": 5320 } },
+        { "text": "to", "t0": 532, "t1": 546, "offsets": { "from": 5320, "to": 5460 } },
+        { "text": "bring", "t0": 546, "t1": 573, "offsets": { "from": 5460, "to": 5730 } },
+        { "text": "some", "t0": 573, "t1": 596, "offsets": { "from": 5730, "to": 5960 } },
+        { "text": "water.", "t0": 596, "t1": 632, "offsets": { "from": 5960, "to": 6320 } }
+      ],
+      "tokens": [
+        { "text": "▁Welcome", "p": 0.999961, "t0": -1, "t1": -1, "offsets": { "from": -10, "to": -10 } },
+        { "text": "▁to", "p": 1, "t0": -1, "t1": -1, "offsets": { "from": -10, "to": -10 } },
+        { "text": "▁the", "p": 0.999993, "t0": -1, "t1": -1, "offsets": { "from": -10, "to": -10 } },
+        { "text": "▁mountains", "p": 0.999772, "t0": -1, "t1": -1, "offsets": { "from": -10, "to": -10 } },
+        { "text": ".", "p": 0.998243, "t0": -1, "t1": -1, "offsets": { "from": -10, "to": -10 } },
+        { "text": "▁Today", "p": 0.999993, "t0": -1, "t1": -1, "offsets": { "from": -10, "to": -10 } },
+        { "text": ",", "p": 0.991633, "t0": -1, "t1": -1, "offsets": { "from": -10, "to": -10 } },
+        { "text": "▁we", "p": 0.999995, "t0": -1, "t1": -1, "offsets": { "from": -10, "to": -10 } },
+        { "text": "▁are", "p": 0.910716, "t0": -1, "t1": -1, "offsets": { "from": -10, "to": -10 } },
+        { "text": "▁going", "p": 1, "t0": -1, "t1": -1, "offsets": { "from": -10, "to": -10 } },
+        { "text": "▁to", "p": 1, "t0": -1, "t1": -1, "offsets": { "from": -10, "to": -10 } },
+        { "text": "▁expl", "p": 1, "t0": -1, "t1": -1, "offsets": { "from": -10, "to": -10 } },
+        { "text": "ore", "p": 1, "t0": -1, "t1": -1, "offsets": { "from": -10, "to": -10 } },
+        { "text": "▁a", "p": 1, "t0": -1, "t1": -1, "offsets": { "from": -10, "to": -10 } },
+        { "text": "▁beautiful", "p": 1, "t0": -1, "t1": -1, "offsets": { "from": -10, "to": -10 } },
+        { "text": "▁la", "p": 0.999999, "t0": -1, "t1": -1, "offsets": { "from": -10, "to": -10 } },
+        { "text": "ke", "p": 1, "t0": -1, "t1": -1, "offsets": { "from": -10, "to": -10 } },
+        { "text": ".", "p": 0.999625, "t0": -1, "t1": -1, "offsets": { "from": -10, "to": -10 } },
+        { "text": "▁Please", "p": 1, "t0": -1, "t1": -1, "offsets": { "from": -10, "to": -10 } },
+        { "text": "▁remember", "p": 1, "t0": -1, "t1": -1, "offsets": { "from": -10, "to": -10 } },
+        { "text": "▁to", "p": 1, "t0": -1, "t1": -1, "offsets": { "from": -10, "to": -10 } },
+        { "text": "▁bring", "p": 1, "t0": -1, "t1": -1, "offsets": { "from": -10, "to": -10 } },
+        { "text": "▁some", "p": 1, "t0": -1, "t1": -1, "offsets": { "from": -10, "to": -10 } },
+        { "text": "▁water", "p": 1, "t0": -1, "t1": -1, "offsets": { "from": -10, "to": -10 } },
+        { "text": ".", "p": 0.999987, "t0": -1, "t1": -1, "offsets": { "from": -10, "to": -10 } }
+      ]
+    }
+  ]
+}

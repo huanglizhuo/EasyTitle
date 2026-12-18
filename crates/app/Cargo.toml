@@ -1,0 +1,10 @@
+[package]
+name = "tr-desktop"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+tr-core = { path = "../core" }
+gpui = "=0.3.0"
+rfd = "0.15"
+gpui_platform = { version = "=0.3.0", features = ["font-kit"] }

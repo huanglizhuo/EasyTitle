@@ -1,0 +1,1471 @@
+//! 轻幕 V0.1 —— macOS 本地字幕工具:视频/音频 → 本地识别 + 本地翻译 → SRT/VTT/TXT。
+//! GUI 采用 GPUI 0.3 原生渲染;转换任务运行在独立线程，进度经 mpsc 回传主线程。
+
+use std::{
+    any::Any,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, TryRecvError},
+    },
+    thread,
+    time::Duration,
+};
+
+mod queue;
+mod queue_view;
+use queue::{Item, Queue, Status};
+
+use gpui::{
+    Anchor, App, Bounds, ClickEvent, Context, Div, ExternalPaths, FontWeight, IntoElement,
+    ParentElement, QuitMode, Render, SharedString, Task, TitlebarOptions, Window, WindowBounds,
+    WindowOptions, anchored, deferred, div, prelude::*, px, relative, rgb, rgba, size,
+};
+use gpui_platform::application;
+use tr_core::{Format, Job, Mode, SOURCES, TARGETS};
+
+// 品牌色:暖白底色，湛青点缀。
+const BG: u32 = 0xF7F4EF;
+const CARD: u32 = 0xFFFFFF;
+const BORDER: u32 = 0xE4DED2;
+const TEXT: u32 = 0x2A2620;
+const LABEL: u32 = 0x6B655B;
+const TEXT_DIM: u32 = 0x736D62;
+const TEXT_FAINT: u32 = 0x797164;
+const TRACK: u32 = 0xEAE5DA;
+const TEAL: u32 = 0x0F766E;
+const TEAL_DARK: u32 = 0x0C5F58;
+const TEAL_SOFT: u32 = 0xEAF3F0;
+const TEAL_BORDER: u32 = 0xC5DBD5;
+const RED: u32 = 0xA33A2B;
+const RED_SOFT: u32 = 0xF9EDEA;
+const RED_BORDER: u32 = 0xE3C7C0;
+
+const MEDIA_EXTS: &[&str] = &[
+    "mp4", "mkv", "mov", "avi", "webm", "m4v", "flv", "ts", "mp3", "wav", "m4a", "flac", "aac",
+    "ogg", "opus", "aiff", "aif",
+];
+const DEFAULT_ASR: &str = "默认 · Cohere Transcribe 2 (2B) · Q8_0";
+const DEFAULT_MT: &str = "默认 · Hy-MT3-1.8B · Q8_0";
+const DOWNLOAD_HINT: &str = "默认模型按需下载，合计约 4.22 GB。可选择同系列的 GGUF 量化模型。";
+const DEFAULT_ASR_BYTES: u64 = 2_313_732_064;
+
+/// 后台线程 → UI 线程的消息。
+enum Msg {
+    Progress(usize, String, f32),
+    Done(usize, Result<PathBuf, String>),
+    BatchFailed(String),
+    BatchDone,
+    Disconnected,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Menu {
+    Closed,
+    Source,
+    Target,
+}
+
+#[derive(Clone, Copy)]
+enum Which {
+    Source,
+    Target,
+}
+
+impl Which {
+    fn menu(self) -> Menu {
+        match self {
+            Which::Source => Menu::Source,
+            Which::Target => Menu::Target,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Pick {
+    Media,
+    Asr,
+    Mt,
+    OutDir,
+}
+
+struct AppView {
+    queue: Queue,
+    notice: Option<String>,
+    source: &'static str,
+    target: &'static str,
+    mode: Mode,
+    format: Format,
+    menu: Menu,
+    menu_close_guard: bool,
+    advanced: bool,
+    asr_model: Option<PathBuf>,
+    mt_model: Option<PathBuf>,
+    output_dir: Option<PathBuf>,
+    asr_concurrency: usize,
+    cancel: Option<Arc<AtomicBool>>,
+    cancel_requested: bool,
+    worker: Option<thread::JoinHandle<()>>,
+    job_task: Option<Task<()>>,
+    pick_task: Option<Task<()>>,
+    drag_hover: bool,
+}
+
+impl Drop for AppView {
+    fn drop(&mut self) {
+        if let Some(flag) = &self.cancel {
+            flag.store(true, Ordering::Relaxed);
+        }
+        // Give the worker time to reap FFmpeg, CrispASR or llama-server before exit.
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl AppView {
+    fn new() -> Self {
+        Self {
+            queue: Queue::default(),
+            notice: None,
+            source: "auto",
+            target: "zh",
+            mode: Mode::Translated,
+            format: Format::Srt,
+            menu: Menu::Closed,
+            menu_close_guard: false,
+            advanced: false,
+            asr_model: None,
+            mt_model: None,
+            output_dir: None,
+            asr_concurrency: 0,
+            cancel: None,
+            cancel_requested: false,
+            worker: None,
+            job_task: None,
+            pick_task: None,
+            drag_hover: false,
+        }
+    }
+
+    fn enqueue(&mut self, paths: impl IntoIterator<Item = PathBuf>, cx: &mut Context<Self>) {
+        let mut skipped = 0;
+        for path in paths {
+            if !path.is_file() || !self.queue.push(path) {
+                skipped += 1;
+            }
+        }
+        self.notice =
+            (skipped > 0).then(|| format!("已跳过 {skipped} 项重复文件、文件夹或无效路径。"));
+        self.menu = Menu::Closed;
+        cx.notify();
+    }
+
+    fn pick(&mut self, kind: Pick, cx: &mut Context<Self>) {
+        let task = cx.spawn(async move |this, cx| {
+            let dialog = match kind {
+                Pick::Media => rfd::AsyncFileDialog::new()
+                    .set_title("选择视频或音频文件")
+                    .add_filter("媒体文件", MEDIA_EXTS)
+                    .add_filter("所有文件", &["*"]),
+                Pick::Asr | Pick::Mt => rfd::AsyncFileDialog::new()
+                    .set_title("选择 GGUF 模型文件")
+                    .add_filter("GGUF 模型", &["gguf"])
+                    .add_filter("所有文件", &["*"]),
+                Pick::OutDir => rfd::AsyncFileDialog::new().set_title("选择输出目录"),
+            };
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    match kind {
+                        Pick::Media => dialog.pick_files().await.unwrap_or_default(),
+                        Pick::OutDir => dialog.pick_folder().await.into_iter().collect(),
+                        _ => dialog.pick_file().await.into_iter().collect(),
+                    }
+                })
+                .await;
+            if !picked.is_empty() {
+                this.update(cx, |v, cx| {
+                    let mut paths = picked.iter().map(|handle| handle.path().to_path_buf());
+                    match kind {
+                        Pick::Media => v.enqueue(paths, cx),
+                        _ if v.queue.running().is_some() => return,
+                        Pick::Asr => v.asr_model = paths.next(),
+                        Pick::Mt => v.mt_model = paths.next(),
+                        Pick::OutDir => v.output_dir = paths.next(),
+                    }
+                    cx.notify();
+                })
+                .ok();
+            }
+        });
+        self.pick_task = Some(task);
+    }
+
+    fn start(&mut self, cx: &mut Context<Self>) {
+        let Some(mut rx) = self.begin_batch() else {
+            return;
+        };
+        self.notice = None;
+        cx.notify();
+        self.job_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let msg = match rx.try_recv() {
+                    Ok(msg) => msg,
+                    Err(TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(60))
+                            .await;
+                        continue;
+                    }
+                    Err(TryRecvError::Disconnected) => Msg::Disconnected,
+                };
+                match msg {
+                    Msg::Progress(id, stage, progress) => {
+                        if this
+                            .update(cx, |v, cx| {
+                                if !v.cancel_requested {
+                                    v.queue.update_progress(id, stage, progress);
+                                    cx.notify();
+                                }
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Msg::Done(id, result) => {
+                        if this
+                            .update(cx, |v, cx| {
+                                let stopped = v.cancel_requested;
+                                v.queue.finish(id, result, stopped);
+                                cx.notify();
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Msg::BatchFailed(error) => {
+                        if this
+                            .update(cx, |v, cx| {
+                                let stopped = v.cancel_requested;
+                                let ids: Vec<usize> =
+                                    v.queue.running_items().map(|item| item.id).collect();
+                                for id in ids {
+                                    v.queue.finish(id, Err(error.clone()), stopped);
+                                }
+                                cx.notify();
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Msg::Disconnected => {
+                        let _ = this.update(cx, |v, cx| {
+                            let stopped = v.cancel_requested;
+                            let ids: Vec<usize> =
+                                v.queue.running_items().map(|item| item.id).collect();
+                            for id in ids {
+                                v.queue.finish(id, Err("后台任务意外退出".into()), stopped);
+                            }
+                            v.finish_batch();
+                            cx.notify();
+                        });
+                        return;
+                    }
+                    Msg::BatchDone => {
+                        let next = this.update(cx, |v, cx| {
+                            let stopped = v.cancel_requested;
+                            v.finish_batch();
+                            cx.notify();
+                            if stopped { None } else { v.begin_batch() }
+                        });
+                        match next {
+                            Ok(Some(next)) => rx = next,
+                            Ok(None) => return,
+                            Err(_) => return,
+                        }
+                    }
+                }
+            }
+        }));
+    }
+
+    fn begin_batch(&mut self) -> Option<mpsc::Receiver<Msg>> {
+        let count = self.queue.pending();
+        if count == 0 {
+            return None;
+        }
+        self.menu = Menu::Closed;
+        let mut jobs = Vec::with_capacity(count);
+        while let Some((id, input)) = self.queue.start_next(count) {
+            let job = tr_core::prepare_job(&Job {
+                input,
+                source: self.source.to_string(),
+                target: self.target.to_string(),
+                mode: self.mode,
+                format: self.format,
+                output_dir: self.output_dir.clone(),
+                asr_model: self.asr_model.clone(),
+                mt_model: self.mt_model.clone(),
+            });
+            jobs.push((id, job));
+        }
+        let concurrency = if self.asr_concurrency == 0 {
+            self.auto_asr_concurrency()
+        } else {
+            self.asr_concurrency
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel = Some(cancel.clone());
+        self.cancel_requested = false;
+
+        let (tx, rx) = mpsc::channel::<Msg>();
+        self.worker = Some(thread::spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_batch(jobs, concurrency, cancel.clone(), tx.clone())
+            }));
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    let _ = tx.send(Msg::BatchFailed(error));
+                }
+                Err(panicked) => {
+                    let _ = tx.send(Msg::BatchFailed(panic_message(&panicked)));
+                }
+            }
+            let _ = tx.send(Msg::BatchDone);
+        }));
+        Some(rx)
+    }
+
+    fn finish_batch(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        self.cancel = None;
+        self.cancel_requested = false;
+    }
+
+    fn auto_asr_concurrency(&self) -> usize {
+        let bytes = self
+            .asr_model
+            .as_ref()
+            .and_then(|path| path.metadata().ok())
+            .map(|metadata| metadata.len())
+            .unwrap_or(DEFAULT_ASR_BYTES);
+        tr_core::sys_mem::recommended_asr_concurrency(bytes, false)
+    }
+
+    fn cancel_job(&mut self, cx: &mut Context<Self>) {
+        if let Some(flag) = &self.cancel
+            && !flag.load(Ordering::Relaxed)
+        {
+            flag.store(true, Ordering::Relaxed);
+            self.cancel_requested = true;
+            let ids: Vec<usize> = self.queue.running_items().map(|item| item.id).collect();
+            for id in ids {
+                let progress = self
+                    .queue
+                    .items
+                    .iter()
+                    .find(|item| item.id == id)
+                    .map(|item| item.progress)
+                    .unwrap_or(0.0);
+                self.queue
+                    .update_progress(id, "正在取消，等待任务结束…".into(), progress);
+            }
+            cx.notify();
+        }
+    }
+
+    fn reveal_item(&self, id: usize) {
+        if let Some(Item {
+            status: Status::Done(path),
+            ..
+        }) = self.queue.items.iter().find(|i| i.id == id)
+        {
+            let _ = Command::new("open").arg("-R").arg(path).spawn();
+        }
+    }
+
+    fn show_error(&mut self, id: usize, cx: &mut Context<Self>) {
+        if let Some(Item {
+            input,
+            status: Status::Failed(error),
+            ..
+        }) = self.queue.items.iter().find(|i| i.id == id)
+        {
+            self.notice = Some(format!("{}\n{error}", input.display()));
+            cx.notify();
+        }
+    }
+
+    fn remove_item(&mut self, id: usize, cx: &mut Context<Self>) {
+        self.queue.remove(id);
+        self.notice = None;
+        cx.notify();
+    }
+
+    fn retry_item(&mut self, id: usize, cx: &mut Context<Self>) {
+        self.notice = (!self.queue.retry(id)).then(|| "该文件已在队列中。".to_owned());
+        cx.notify();
+    }
+
+    fn clear_finished(&mut self, cx: &mut Context<Self>) {
+        self.queue.clear_finished();
+        cx.notify();
+    }
+
+    fn clear_queue(&mut self, cx: &mut Context<Self>) {
+        self.queue.clear();
+        self.notice = None;
+        cx.notify();
+    }
+
+    fn pick_mode(this: &mut Self, i: usize, _cx: &mut Context<Self>) {
+        if let Some(mode) = [Mode::Original, Mode::Translated, Mode::Bilingual].get(i) {
+            this.mode = *mode;
+        }
+    }
+
+    fn pick_format(this: &mut Self, i: usize, _cx: &mut Context<Self>) {
+        if let Some(format) = [Format::Srt, Format::Vtt, Format::Txt].get(i) {
+            this.format = *format;
+        }
+    }
+
+    fn pick_asr_concurrency(this: &mut Self, i: usize, _cx: &mut Context<Self>) {
+        if i <= 3 {
+            this.asr_concurrency = i;
+        }
+    }
+
+    fn open_asr(this: &mut Self, cx: &mut Context<Self>) {
+        this.pick(Pick::Asr, cx);
+    }
+
+    fn open_mt(this: &mut Self, cx: &mut Context<Self>) {
+        this.pick(Pick::Mt, cx);
+    }
+
+    fn open_out(this: &mut Self, cx: &mut Context<Self>) {
+        this.pick(Pick::OutDir, cx);
+    }
+
+    fn reset_asr(this: &mut Self, cx: &mut Context<Self>) {
+        this.asr_model = None;
+        cx.notify();
+    }
+
+    fn reset_mt(this: &mut Self, cx: &mut Context<Self>) {
+        this.mt_model = None;
+        cx.notify();
+    }
+
+    fn reset_out(this: &mut Self, cx: &mut Context<Self>) {
+        this.output_dir = None;
+        cx.notify();
+    }
+
+    fn set_lang(&mut self, which: Which, code: &'static str, cx: &mut Context<Self>) {
+        if self.queue.running().is_some() {
+            return;
+        }
+        match which {
+            Which::Source => self.source = code,
+            Which::Target => self.target = code,
+        }
+        cx.notify();
+    }
+
+    fn header() -> Div {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_3()
+            .child(
+                div()
+                    .size(px(38.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_lg()
+                    .bg(rgb(TEAL))
+                    .text_size(px(18.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(0xFFFFFF))
+                    .child("轻"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .text_size(px(19.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("轻幕"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(TEXT_FAINT))
+                            .child("本地视频字幕 · 识别与翻译"),
+                    ),
+            )
+    }
+
+    fn drop_card(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let hovering = self.drag_hover;
+        let empty = self.queue.items.is_empty();
+        let inner = if !empty {
+            div()
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(TEAL))
+                .child("＋  拖入或点选更多音视频")
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    div()
+                        .text_base()
+                        .text_color(rgb(TEXT))
+                        .child("拖入一个或多个视频、音频文件"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(TEXT_DIM))
+                        .child("支持 mp4、mkv、mov、mp3、wav 等常见格式"),
+                )
+                .child(
+                    div()
+                        .mt_1()
+                        .px_4()
+                        .py_1p5()
+                        .rounded_full()
+                        .bg(rgba(0x0F766E1F))
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(TEAL_DARK))
+                        .child("浏览文件…"),
+                )
+        };
+        div()
+            .id("drop")
+            .w_full()
+            .min_h(px(if empty { 170. } else { 46. }))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .rounded_xl()
+            .border_2()
+            .border_dashed()
+            .when(hovering, |el| {
+                el.border_color(rgb(TEAL)).bg(rgba(0x0F766E14))
+            })
+            .when(!hovering, |el| el.border_color(rgb(0xDAD3C5)).bg(rgb(CARD)))
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                this.drag_hover = *hovered;
+                cx.notify();
+            }))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.pick(Pick::Media, cx);
+            }))
+            .child(inner)
+    }
+
+    fn lang_col(&mut self, which: Which, cx: &mut Context<Self>) -> Div {
+        let label = match which {
+            Which::Source => "视频语言",
+            Which::Target => "字幕语言",
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .flex_1()
+            .child(div().text_sm().text_color(rgb(LABEL)).child(label))
+            .child(self.dropdown(which, cx))
+    }
+
+    fn dropdown(&mut self, which: Which, cx: &mut Context<Self>) -> impl IntoElement {
+        let (entries, current, id) = match which {
+            Which::Source => (SOURCES, self.source, "src"),
+            Which::Target => (TARGETS, self.target, "tgt"),
+        };
+        let label = entries
+            .iter()
+            .find(|(code, _)| *code == current)
+            .map(|(_, name)| *name)
+            .unwrap_or(current);
+        let open = self.menu == which.menu();
+        let mut trigger = div()
+            .id(id)
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .bg(rgb(CARD))
+            .border_1()
+            .when(open, |el| el.border_color(rgb(TEAL)))
+            .when(!open, |el| {
+                el.border_color(rgb(BORDER))
+                    .hover(|el| el.border_color(rgb(0x9DB8B2)))
+            })
+            .text_sm()
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if this.queue.running().is_some() {
+                    return;
+                }
+                if this.menu_close_guard {
+                    this.menu_close_guard = false;
+                } else {
+                    this.menu = if this.menu == which.menu() {
+                        Menu::Closed
+                    } else {
+                        which.menu()
+                    };
+                }
+                cx.notify();
+            }))
+            .child(label)
+            .child(div().text_xs().text_color(rgb(TEXT_DIM)).child(if open {
+                "⌃"
+            } else {
+                "⌄"
+            }));
+        if open {
+            trigger = trigger.child(
+                deferred(
+                    anchored()
+                        .anchor(Anchor::TopLeft)
+                        .snap_to_window_with_margin(px(8.))
+                        .child(
+                            div()
+                                .id("menu")
+                                .occlude()
+                                .overflow_y_scroll()
+                                .max_h(px(300.))
+                                .w(px(240.))
+                                .p_1()
+                                .bg(rgb(CARD))
+                                .border_1()
+                                .border_color(rgb(0xD9D2C4))
+                                .rounded_md()
+                                .shadow_lg()
+                                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                                    this.menu = Menu::Closed;
+                                    this.menu_close_guard = true;
+                                    cx.notify();
+                                }))
+                                .children(entries.iter().enumerate().map(|(i, (code, name))| {
+                                    let code = *code;
+                                    let selected = code == current;
+                                    div()
+                                        .id((id, i))
+                                        .px_3()
+                                        .py_1p5()
+                                        .rounded_sm()
+                                        .text_sm()
+                                        .when(selected, |el| {
+                                            el.bg(rgb(TEAL_SOFT))
+                                                .text_color(rgb(TEAL_DARK))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                        })
+                                        .when(!selected, |el| {
+                                            el.text_color(rgb(TEXT))
+                                                .hover(|el| el.bg(rgb(0xF3F0E9)))
+                                        })
+                                        .on_click(cx.listener(
+                                            move |this, _: &ClickEvent, _, cx| {
+                                                cx.stop_propagation();
+                                                this.set_lang(which, code, cx);
+                                                this.menu = Menu::Closed;
+                                                cx.notify();
+                                            },
+                                        ))
+                                        .child(*name)
+                                })),
+                        ),
+                )
+                .priority(10),
+            );
+        }
+        trigger
+    }
+
+    fn control_col(label: &'static str, control: impl IntoElement) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .flex_1()
+            .child(div().text_sm().text_color(rgb(LABEL)).child(label))
+            .child(control)
+    }
+
+    fn segmented(
+        &mut self,
+        id: &'static str,
+        labels: &[&'static str],
+        selected: usize,
+        on_pick: fn(&mut Self, usize, &mut Context<Self>),
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut row = div()
+            .flex()
+            .flex_row()
+            .gap_1()
+            .p_1()
+            .rounded_md()
+            .bg(rgb(0xEDE8DF));
+        for (i, label) in labels.iter().enumerate() {
+            let selected = i == selected;
+            let pick = on_pick;
+            row = row.child(
+                div()
+                    .id((id, i))
+                    .flex_grow(1.)
+                    .text_center()
+                    .py_1p5()
+                    .rounded_sm()
+                    .text_sm()
+                    .when(selected, |el| {
+                        el.bg(rgb(CARD))
+                            .shadow_sm()
+                            .text_color(rgb(TEAL))
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(!selected, |el| {
+                        el.text_color(rgb(TEXT_DIM))
+                            .hover(|el| el.bg(rgb(0xF4F1EA)))
+                    })
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if this.queue.running().is_some() {
+                            return;
+                        }
+                        pick(this, i, cx);
+                        cx.notify();
+                    }))
+                    .child(*label),
+            );
+        }
+        row
+    }
+
+    fn chip(
+        &mut self,
+        id: &'static str,
+        label: &'static str,
+        action: fn(&mut Self, &mut Context<Self>),
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id(id)
+            .px(px(10.))
+            .py_1()
+            .rounded_md()
+            .bg(rgb(CARD))
+            .border_1()
+            .border_color(rgb(0xDDD6C9))
+            .text_xs()
+            .text_color(rgb(TEAL))
+            .hover(|el| el.border_color(rgb(TEAL)))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if this.queue.running().is_some() {
+                    return;
+                }
+                action(this, cx);
+            }))
+            .child(label)
+    }
+
+    fn setting_row(
+        &mut self,
+        (id, reset_id, label): (&'static str, &'static str, &'static str),
+        value: String,
+        is_custom: bool,
+        on_pick: fn(&mut Self, &mut Context<Self>),
+        on_reset: fn(&mut Self, &mut Context<Self>),
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .w(px(64.))
+                    .flex_shrink_0()
+                    .text_sm()
+                    .text_color(rgb(LABEL))
+                    .child(label),
+            )
+            .child(
+                div()
+                    .flex_grow(1.)
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_sm()
+                    .when(is_custom, |el| el.text_color(rgb(TEAL_DARK)))
+                    .when(!is_custom, |el| el.text_color(rgb(TEXT_DIM)))
+                    .child(value),
+            )
+            .child(self.chip(id, "选择…", on_pick, cx));
+        if is_custom {
+            row = row.child(self.chip(reset_id, "恢复默认", on_reset, cx));
+        }
+        row
+    }
+
+    fn advanced(&mut self, cx: &mut Context<Self>) -> Div {
+        let expanded = self.advanced;
+        let mut section = div().flex().flex_col().gap_2().child(
+            div()
+                .id("adv")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.advanced = !this.advanced;
+                    this.menu = Menu::Closed;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(TEAL))
+                        .child(if expanded {
+                            "收起高级设置"
+                        } else {
+                            "高级设置"
+                        }),
+                )
+                .child(div().flex_grow(1.).h(px(1.)).bg(rgb(BORDER))),
+        );
+        if expanded {
+            let automatic = self.auto_asr_concurrency();
+            let concurrency_hint = match tr_core::sys_mem::memory_info() {
+                Some(info) => format!(
+                    "检测到本机可用内存 {:.1} GB，自动并发：{automatic}",
+                    info.avail_bytes as f64 / 1024f64.powi(3)
+                ),
+                None => format!("未检测到可用内存，自动并发：{automatic}"),
+            };
+            section = section
+                .child(Self::control_col(
+                    "识别并发",
+                    self.segmented(
+                        "asr-concurrency-seg",
+                        &["自动（推荐）", "1", "2", "3"],
+                        self.asr_concurrency,
+                        Self::pick_asr_concurrency,
+                        cx,
+                    ),
+                ))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(TEXT_FAINT))
+                        .child(concurrency_hint),
+                )
+                .child(self.setting_row(
+                    ("asr-pick", "asr-reset", "识别模型"),
+                    file_label(self.asr_model.as_deref(), DEFAULT_ASR),
+                    self.asr_model.is_some(),
+                    Self::open_asr,
+                    Self::reset_asr,
+                    cx,
+                ))
+                .child(self.setting_row(
+                    ("mt-pick", "mt-reset", "翻译模型"),
+                    file_label(self.mt_model.as_deref(), DEFAULT_MT),
+                    self.mt_model.is_some(),
+                    Self::open_mt,
+                    Self::reset_mt,
+                    cx,
+                ))
+                .child(self.setting_row(
+                    ("out-pick", "out-reset", "输出目录"),
+                    match &self.output_dir {
+                        Some(dir) => dir.display().to_string(),
+                        None => "与源文件相同".into(),
+                    },
+                    self.output_dir.is_some(),
+                    Self::open_out,
+                    Self::reset_out,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(TEXT_FAINT))
+                        .child(DOWNLOAD_HINT),
+                );
+        }
+        section
+    }
+
+    fn action(&mut self, cx: &mut Context<Self>) -> Div {
+        if self.queue.is_running() {
+            let running = self.queue.running_count();
+            let remaining = self.queue.pending();
+            let title = if running == 1 {
+                let current = self.queue.running().unwrap();
+                format!(
+                    "{}  ·  还有 {remaining} 项等待",
+                    file_label(Some(&current.input), "")
+                )
+            } else {
+                format!("本批次 {running} 项  ·  还有 {remaining} 项等待")
+            };
+            return self.progress_panel(title, cx);
+        }
+        let pending = self.queue.pending();
+        let enabled = pending > 0;
+        if !enabled && !self.queue.items.is_empty() {
+            let done = self
+                .queue
+                .items
+                .iter()
+                .filter(|i| matches!(i.status, Status::Done(_)))
+                .count();
+            let failed = self
+                .queue
+                .items
+                .iter()
+                .filter(|i| matches!(i.status, Status::Failed(_)))
+                .count();
+            let cancelled = self.queue.items.len() - done - failed;
+            let mut summary = format!("已完成 {done} 项");
+            if failed > 0 {
+                summary.push_str(&format!("  ·  失败 {failed} 项"));
+            }
+            if cancelled > 0 {
+                summary.push_str(&format!("  ·  已取消 {cancelled} 项"));
+            }
+            return div()
+                .rounded_lg()
+                .py_3()
+                .bg(rgb(TEAL_SOFT))
+                .text_color(rgb(TEAL_DARK))
+                .text_center()
+                .child(summary);
+        }
+        div().child(
+            div()
+                .id("go")
+                .w_full()
+                .h(px(46.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_lg()
+                .text_size(px(15.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .when(enabled, |el| {
+                    el.bg(rgb(TEAL))
+                        .text_color(rgb(0xFFFFFF))
+                        .hover(|el| el.bg(rgb(TEAL_DARK)))
+                })
+                .when(!enabled, |el| {
+                    el.bg(rgb(0xDCD6CA)).text_color(rgb(0x655E54))
+                })
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.start(cx);
+                }))
+                .child(if enabled {
+                    format!("开始生成字幕  ·  {pending} 个文件")
+                } else {
+                    "请先选择文件".to_owned()
+                }),
+        )
+    }
+
+    fn progress_panel(&mut self, title: String, cx: &mut Context<Self>) -> Div {
+        let progress = self.queue.batch_progress();
+        let pct = (progress * 100.).round() as u32;
+        let cancel_requested = self.cancel_requested;
+        let running = self.queue.running_count();
+        let stage = if cancel_requested {
+            "正在取消，等待本批任务结束…".to_string()
+        } else if running == 1 {
+            self.queue.running().unwrap().stage.clone()
+        } else {
+            format!("{running} 个任务的分项进度见上方队列")
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_4()
+            .rounded_lg()
+            .bg(rgb(CARD))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(div().text_sm().min_w(px(0.)).truncate().child(title))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(TEAL))
+                            .child(format!("{pct}%")),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .h(px(6.))
+                    .rounded_full()
+                    .bg(rgb(TRACK))
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .h_full()
+                            .w(relative(progress))
+                            .rounded_full()
+                            .bg(rgb(TEAL)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(TEXT_DIM))
+                            .truncate()
+                            .child(stage),
+                    )
+                    .child(
+                        div()
+                            .id("cancel")
+                            .px_4()
+                            .py_1p5()
+                            .rounded_md()
+                            .bg(rgb(CARD))
+                            .border_1()
+                            .border_color(rgb(0xD6CFC1))
+                            .text_sm()
+                            .text_color(rgb(TEXT_DIM))
+                            .hover(|el| el.border_color(rgb(RED)).text_color(rgb(RED)))
+                            .when(cancel_requested, |el| el.opacity(0.6))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.cancel_job(cx);
+                            }))
+                            .child(if cancel_requested {
+                                "取消中…"
+                            } else {
+                                "取消当前并停止队列"
+                            }),
+                    ),
+            )
+    }
+
+    fn notice_panel(&self, text: String, cx: &mut Context<Self>) -> Div {
+        div()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(RED_BORDER))
+            .bg(rgb(RED_SOFT))
+            .p_3()
+            .flex()
+            .items_start()
+            .gap_2()
+            .text_color(rgb(RED))
+            .text_sm()
+            .child(div().flex_1().min_w(px(0.)).child(text))
+            .child(
+                div()
+                    .id("dismiss")
+                    .cursor_pointer()
+                    .child("关闭")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.notice = None;
+                        cx.notify();
+                    })),
+            )
+    }
+}
+
+impl Render for AppView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let running = self.queue.running().is_some();
+        let mode_idx = match self.mode {
+            Mode::Original => 0,
+            Mode::Translated => 1,
+            Mode::Bilingual => 2,
+        };
+        let format_idx = match self.format {
+            Format::Srt => 0,
+            Format::Vtt => 1,
+            Format::Txt => 2,
+        };
+        div()
+            .id("root")
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.enqueue(paths.paths().iter().cloned(), cx);
+            }))
+            .font_family("PingFang SC")
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(BG))
+            .text_color(rgb(TEXT))
+            .text_size(px(14.))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, _| {
+                this.menu_close_guard = false;
+            }))
+            .child(
+                div()
+                    .id("scroll")
+                    .overflow_y_scroll()
+                    .flex_grow(1.)
+                    .min_h(px(0.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(640.))
+                            .px_8()
+                            .py_5()
+                            .flex_none()
+                            .flex()
+                            .flex_col()
+                            .gap_4()
+                            .child(Self::header())
+                            .child(self.drop_card(cx))
+                            .when(!self.queue.items.is_empty(), |el| {
+                                el.child(self.queue_panel(cx))
+                            })
+                            .when_some(self.notice.clone(), |el, msg| {
+                                el.child(self.notice_panel(msg, cx))
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap_4()
+                                    .child(self.lang_col(Which::Source, cx))
+                                    .child(self.lang_col(Which::Target, cx)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap_5()
+                                    .child(Self::control_col(
+                                        "字幕内容",
+                                        self.segmented(
+                                            "mode-seg",
+                                            &["仅原文", "仅译文", "双语"],
+                                            mode_idx,
+                                            Self::pick_mode,
+                                            cx,
+                                        ),
+                                    ))
+                                    .child(Self::control_col(
+                                        "输出格式",
+                                        self.segmented(
+                                            "format-seg",
+                                            &["SRT", "VTT", "TXT"],
+                                            format_idx,
+                                            Self::pick_format,
+                                            cx,
+                                        ),
+                                    )),
+                            )
+                            .child(self.advanced(cx))
+                            .child(self.action(cx))
+                            .child(if running {
+                                div()
+                            } else {
+                                div()
+                                    .pt_2()
+                                    .text_center()
+                                    .text_xs()
+                                    .text_color(rgb(TEXT_FAINT))
+                                    .child("轻幕 v0.1 · 识别与翻译均在本机完成")
+                            }),
+                    ),
+            )
+    }
+}
+
+fn file_label(path: Option<&Path>, default: &str) -> String {
+    match path {
+        Some(path) => path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        None => default.to_string(),
+    }
+}
+
+fn panic_message(panic: &Box<dyn Any + Send>) -> String {
+    if let Some(msg) = panic.downcast_ref::<&'static str>() {
+        format!("内部错误:{msg}")
+    } else if let Some(msg) = panic.downcast_ref::<String>() {
+        format!("内部错误:{msg}")
+    } else {
+        "内部错误:任务发生未知崩溃".to_string()
+    }
+}
+
+fn run_batch(
+    jobs: Vec<(usize, Job)>,
+    asr_concurrency: usize,
+    cancel: Arc<AtomicBool>,
+    tx: mpsc::Sender<Msg>,
+) -> Result<(), String> {
+    let mut active = Vec::with_capacity(jobs.len());
+    for (id, job) in jobs {
+        match tr_core::validate_job(&job) {
+            Ok(()) => active.push((id, job)),
+            Err(err) => {
+                let _ = tx.send(Msg::Done(id, Err(format!("{err:#}"))));
+            }
+        }
+    }
+    if active.is_empty() {
+        return Ok(());
+    }
+
+    let report_models = |stage: &str, progress: f32| {
+        for (id, _) in &active {
+            let _ = tx.send(Msg::Progress(*id, stage.to_string(), progress * 0.1));
+        }
+    };
+    let (asr_model, mt_model) = tr_core::ensure_models(&active[0].1, &cancel, &report_models)
+        .map_err(|err| format!("模型准备失败：{err:#}"))?;
+
+    let results: Vec<Mutex<Option<Result<Vec<tr_core::Cue>, String>>>> =
+        (0..active.len()).map(|_| Mutex::new(None)).collect();
+    let workers = asr_concurrency.clamp(1, 3).min(active.len());
+    let (prepared_tx, prepared_rx) =
+        mpsc::sync_channel::<(usize, Result<tr_core::recognize::PreparedAudio, String>)>(2);
+    let prepared_rx = Mutex::new(prepared_rx);
+    thread::scope(|scope| {
+        let prefetch_cancel = cancel.clone();
+        let prefetch_ui = tx.clone();
+        let prefetch_model = asr_model.clone();
+        let prefetch_active = &active;
+        scope.spawn(move || {
+            for (index, (id, job)) in prefetch_active.iter().enumerate() {
+                if prefetch_cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let report = |stage: &str, progress: f32| {
+                    let high = if job.mode == Mode::Original {
+                        0.9
+                    } else {
+                        0.65
+                    };
+                    let _ = prefetch_ui.send(Msg::Progress(
+                        *id,
+                        stage.to_string(),
+                        0.1 + (high - 0.1) * progress,
+                    ));
+                };
+                let prepared = tr_core::recognize::prepare_audio(
+                    job,
+                    &prefetch_model,
+                    &prefetch_cancel,
+                    &report,
+                )
+                .map_err(|err| format!("音频准备失败：{err:#}"));
+                if prepared_tx.send((index, prepared)).is_err() {
+                    break;
+                }
+            }
+        });
+
+        for worker in 0..workers {
+            if worker > 0 {
+                for _ in 0..30 {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+            let worker_rx = &prepared_rx;
+            let worker_cancel = &cancel;
+            let worker_ui = &tx;
+            let worker_active = &active;
+            let worker_results = &results;
+            let worker_model = &asr_model;
+            scope.spawn(move || {
+                loop {
+                    let Ok((index, prepared)) = worker_rx.lock().unwrap().recv() else {
+                        break;
+                    };
+                    if worker_cancel.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let (id, job) = &worker_active[index];
+                    let result = prepared.and_then(|prepared| {
+                        let report = |stage: &str, progress: f32| {
+                            let high = if job.mode == Mode::Original {
+                                0.9
+                            } else {
+                                0.65
+                            };
+                            let _ = worker_ui.send(Msg::Progress(
+                                *id,
+                                stage.to_string(),
+                                0.1 + (high - 0.1) * progress,
+                            ));
+                        };
+                        tr_core::recognize::recognize_prepared(
+                            prepared,
+                            job,
+                            worker_model,
+                            worker_cancel,
+                            &report,
+                        )
+                        .map_err(|err| format!("语音识别失败：{err:#}"))
+                        .and_then(|cues| {
+                            if cues.is_empty() {
+                                Err("未识别到语音，请检查音轨和视频语言".into())
+                            } else {
+                                Ok(cues)
+                            }
+                        })
+                    });
+                    *worker_results[index].lock().unwrap() = Some(result);
+                }
+            });
+        }
+    });
+
+    let mut results: Vec<_> = results
+        .into_iter()
+        .map(|result| result.into_inner().unwrap())
+        .collect();
+    let mut session = None;
+    for index in 0..active.len() {
+        let (id, job) = &active[index];
+        let Some(result) = results[index].take() else {
+            let _ = tx.send(Msg::Done(*id, Err("已取消".into())));
+            continue;
+        };
+        let mut cues = match result {
+            Ok(cues) => cues,
+            Err(error) => {
+                let _ = tx.send(Msg::Done(*id, Err(error)));
+                continue;
+            }
+        };
+        if cancel.load(Ordering::Relaxed) {
+            let _ = tx.send(Msg::Done(*id, Err("已取消".into())));
+            continue;
+        }
+
+        if job.mode != Mode::Original {
+            if session.is_none() {
+                let model = mt_model.as_deref().ok_or("翻译模型不可用")?;
+                let report = |stage: &str, progress: f32| {
+                    let _ = tx.send(Msg::Progress(
+                        *id,
+                        stage.to_string(),
+                        0.65 + 0.25 * progress,
+                    ));
+                };
+                session = Some(
+                    tr_core::translate::TranslatorSession::start(
+                        model,
+                        tr_core::translate::configured_mt_slots(),
+                        &cancel,
+                        &report,
+                    )
+                    .map_err(|err| format!("翻译失败：{err:#}"))?,
+                );
+            }
+            let report = |stage: &str, progress: f32| {
+                let _ = tx.send(Msg::Progress(
+                    *id,
+                    stage.to_string(),
+                    0.65 + 0.25 * progress,
+                ));
+            };
+            if let Err(err) =
+                session
+                    .as_ref()
+                    .unwrap()
+                    .translate(&mut cues, &job.target, &cancel, &report)
+            {
+                let _ = tx.send(Msg::Done(*id, Err(format!("翻译失败：{err:#}"))));
+                continue;
+            }
+        } else {
+            let _ = tx.send(Msg::Progress(*id, "跳过翻译".into(), 0.9));
+        }
+        if cancel.load(Ordering::Relaxed) {
+            let _ = tx.send(Msg::Done(*id, Err("已取消".into())));
+            continue;
+        }
+        let report = |stage: &str, progress: f32| {
+            let _ = tx.send(Msg::Progress(*id, stage.to_string(), 0.9 + 0.1 * progress));
+        };
+        let result = tr_core::render_and_write(job, &cues, &report)
+            .map_err(|err| format!("字幕生成失败：{err:#}"));
+        let _ = tx.send(Msg::Done(*id, result));
+    }
+    Ok(())
+}
+
+fn main() {
+    application()
+        .with_quit_mode(QuitMode::LastWindowClosed)
+        .run(|cx: &mut App| {
+            let bounds = Bounds::centered(None, size(px(680.), px(740.)), cx);
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some(SharedString::from("轻幕")),
+                        ..Default::default()
+                    }),
+                    window_min_size: Some(size(px(660.), px(620.))),
+                    ..Default::default()
+                },
+                |_, cx| cx.new(|_| AppView::new()),
+            )
+            .detach_and_log_err(cx);
+            cx.activate(true);
+        });
+}
