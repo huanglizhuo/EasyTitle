@@ -409,6 +409,35 @@ mod tests {
     }
 
     #[test]
+    fn prepared_cache_hit_bypasses_external_tools() {
+        let cues = vec![Cue {
+            start_ms: 0,
+            end_ms: 1000,
+            text: "cached".into(),
+            translation: None,
+        }];
+        let job = Job {
+            input: PathBuf::from("not-needed.mp4"),
+            source: "en".into(),
+            target: "zh".into(),
+            mode: crate::Mode::Translated,
+            format: crate::Format::Srt,
+            output_dir: None,
+            asr_model: None,
+            mt_model: None,
+        };
+        let result = recognize_prepared(
+            PreparedAudio::CacheHit(cues.clone()),
+            &job,
+            Path::new("not-needed.gguf"),
+            &AtomicBool::new(false),
+            &|_, _| {},
+        )
+        .unwrap();
+        assert_eq!(result, cues);
+    }
+
+    #[test]
     fn cache_key_is_stable_and_sensitive() {
         let a = fid("/a/b.mp4", 10, 1);
         let m = fid("/models/q8.bin", 20, 2);
