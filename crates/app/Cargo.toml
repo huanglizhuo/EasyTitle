@@ -7,4 +7,5 @@ edition = "2024"
 tr-core = { path = "../core" }
 gpui = "=0.3.0"
 rfd = "0.15"
+serde_json = "1"
 gpui_platform = { version = "=0.3.0", features = ["font-kit"] }

@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>EasyTitle 网页字幕</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <main>
+    <h1>EasyTitle 网页字幕</h1>
+    <div role="status" aria-live="polite">
+      <p id="title">正在连接 EasyTitle…</p>
+      <p id="hint"></p>
+    </div>
+    <button type="button" id="retry" hidden>重试</button>
+    <a id="releases" href="https://github.com/huanglizhuo/EasyTitle/releases" target="_blank" rel="noreferrer" hidden>打开 Releases</a>
+  </main>
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

@@ -126,7 +126,7 @@ extension/              可直接「加载已解压」，无构建步骤
 {
   "manifest_version": 3,
   "name": "EasyTitle 网页字幕",
-  "version": "0.2.0",
+  "version": "0.1.0",
   "minimum_chrome_version": "116",
   "key": "<固定公钥>",
   "permissions": ["nativeMessaging", "storage", "activeTab", "scripting", "tabCapture", "offscreen"],
@@ -269,7 +269,7 @@ host 名为 `com.easytitle.host`。App 在用户点「启用」时写入 manifes
 - 同一范围先发原文，译文完成后再次发送该范围。整体替换使重复或重试都安全。
 - 拖动进度条不作废结果，因为每条字幕都是绝对时间；只有切换视频才换 `session`。旧 `session` 的消息直接丢弃。
 
-错误码：`VERSION`、`BUSY`、`MODEL_MISSING`、`MODEL_DOWNLOAD`、`DRM`、`UNSUPPORTED_MEDIA`、`URL_BLOCKED`、`DISK_FULL`、`ENGINE_FAILED`。
+错误码：`VERSION`、`BUSY`、`BAD_MESSAGE`、`MODEL_MISSING`、`MODEL_DOWNLOAD`、`DRM`、`UNSUPPORTED_MEDIA`、`URL_BLOCKED`、`DISK_FULL`、`ENGINE_FAILED`。
 
 ---
 

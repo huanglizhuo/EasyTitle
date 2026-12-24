@@ -120,6 +120,8 @@ else
 fi
 bin="$PWD/target/$profile/$rust_bin"
 [ -x "$bin" ] || die "未找到 $bin"
+host_bin="$PWD/target/$profile/easytitle-host"
+[ -x "$host_bin" ] || die "未找到 $host_bin"
 
 # Assemble the bundle: helpers and their dylibs sit next to the executable.
 macos="$app/Contents/MacOS"
@@ -127,12 +129,13 @@ resources="$app/Contents/Resources"
 rm -rf "$app"
 mkdir -p "$macos" "$resources"
 cp "$bin" "$macos/$executable"
+cp "$host_bin" "$macos/easytitle-host"
 cp "$crisp_bin/crispasr" "$crisp_bin/libc2pa_c.dylib" \
     "$crisp_bin/ffmpeg" "$crisp_bin/llama-server" "$macos/"
 for lib in "${llama_dylibs[@]}"; do
     cp "$crisp_bin/$lib" "$macos/"
 done
-chmod 755 "$macos/$executable" "$macos/crispasr" "$macos/ffmpeg" "$macos/llama-server"
+chmod 755 "$macos/$executable" "$macos/easytitle-host" "$macos/crispasr" "$macos/ffmpeg" "$macos/llama-server"
 
 cp "$crisp_bin/LICENSE" "$resources/CRISPASR-LICENSE.txt"
 cp "$crisp_bin/THIRD_PARTY_NOTICES.txt" "$resources/CRISPASR-THIRD_PARTY_NOTICES.txt"
@@ -197,7 +200,8 @@ printf 'APPL????' > "$app/Contents/PkgInfo"
 # Ad-hoc signature: every nested executable/dylib first, then the bundle, then verify.
 codesign --force --sign - "$macos"/*.dylib >/dev/null
 codesign --force --sign - \
-    "$macos/$executable" "$macos/crispasr" "$macos/ffmpeg" "$macos/llama-server" >/dev/null
+    "$macos/$executable" "$macos/easytitle-host" "$macos/crispasr" \
+    "$macos/ffmpeg" "$macos/llama-server" >/dev/null
 codesign --force --sign - "$app" >/dev/null
 codesign --verify --deep --strict "$app" || die "签名校验失败"
 

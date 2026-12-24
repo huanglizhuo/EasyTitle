@@ -14,6 +14,7 @@ use std::{
     time::Duration,
 };
 
+mod browser;
 mod queue;
 mod queue_view;
 use queue::{Item, Queue, Status};
@@ -130,6 +131,7 @@ struct AppView {
     menu: Menu,
     menu_close_guard: bool,
     advanced: bool,
+    browser_error: Option<String>,
     asr_model: Option<PathBuf>,
     mt_model: Option<PathBuf>,
     output_dir: Option<PathBuf>,
@@ -177,6 +179,7 @@ impl AppView {
             menu: Menu::Closed,
             menu_close_guard: false,
             advanced: false,
+            browser_error: None,
             asr_model: None,
             mt_model: None,
             output_dir: None,
@@ -513,6 +516,56 @@ impl AppView {
     fn reset_out(this: &mut Self, cx: &mut Context<Self>) {
         this.output_dir = None;
         cx.notify();
+    }
+
+    fn toggle_browser(this: &mut Self, cx: &mut Context<Self>) {
+        let result = match (browser::base_dir(), std::env::current_exe()) {
+            (Some(base), _) if browser::is_enabled(&base) => browser::disable(&base),
+            (Some(base), Ok(exe)) => browser::enable(&base, &exe),
+            _ => Err("无法确定用户目录或程序位置。".into()),
+        };
+        this.browser_error = result.err();
+        cx.notify();
+    }
+
+    fn browser_section(&mut self, cx: &mut Context<Self>) -> Div {
+        let enabled = browser::base_dir().is_some_and(|base| browser::is_enabled(&base));
+        div()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(div().text_sm().text_color(rgb(LABEL)).child("浏览器字幕"))
+                    .child(
+                        div()
+                            .flex_grow(1.)
+                            .text_sm()
+                            .when(enabled, |el| el.text_color(rgb(TEAL_DARK)))
+                            .when(!enabled, |el| el.text_color(rgb(TEXT_DIM)))
+                            .child(if enabled {
+                                "Chrome · 已启用"
+                            } else {
+                                "Chrome · 未启用"
+                            }),
+                    )
+                    .child(self.chip(
+                        "browser-toggle",
+                        if enabled { "停用" } else { "启用" },
+                        Self::toggle_browser,
+                        cx,
+                    )),
+            )
+            .child(div().text_xs().text_color(rgb(TEXT_FAINT)).child(
+                "扩展安装：在 Chrome 打开 chrome://extensions，开启「开发者模式」，点「加载已解压的扩展程序」，选择解压后的 extension 文件夹。",
+            ))
+            .when_some(self.browser_error.clone(), |el, msg| {
+                el.child(div().text_xs().text_color(rgb(RED)).child(msg))
+            })
     }
 
     fn set_lang(&mut self, which: Which, code: &'static str, cx: &mut Context<Self>) {
@@ -1450,7 +1503,8 @@ impl AppView {
                         .text_xs()
                         .text_color(rgb(TEXT_FAINT))
                         .child(DOWNLOAD_HINT),
-                );
+                )
+                .child(self.browser_section(cx));
         }
         section
     }
@@ -2016,6 +2070,11 @@ fn run_batch(
 }
 
 fn main() {
+    if let (Some(base), Ok(exe)) = (browser::base_dir(), std::env::current_exe())
+        && let Err(err) = browser::repair(&base, &exe)
+    {
+        eprintln!("{err}");
+    }
     application()
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(|cx: &mut App| {
