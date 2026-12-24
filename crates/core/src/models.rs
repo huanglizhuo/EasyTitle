@@ -67,6 +67,101 @@ const ASR_MODEL: ModelSpec<'static> = ModelSpec {
     sha256: "4f9e7fa9b5af1f4f993d6984f2218ffa38502a8578dc821f99aecefbea561820",
 };
 
+const ASR_NANO_MODEL: ModelSpec<'static> = ModelSpec {
+    file: "cohere-transcribe-2-nano-q8_0.gguf",
+    repo: "cstr/cohere-transcribe-2.0-nano-GGUF",
+    revision: "e6ea048e799a67d0d41085ccb48d72f34a6aaecb",
+    label: "语音识别模型",
+    url: "https://huggingface.co/cstr/cohere-transcribe-2.0-nano-GGUF/resolve/e6ea048e799a67d0d41085ccb48d72f34a6aaecb/cohere-transcribe-2-nano-q8_0.gguf",
+    bytes: 504_498_240,
+    sha256: "190d17c4cc5eb57cea55d4b8dae41ec1c033c6f7e8a7bd1efcd526d0cc4e9037",
+};
+
+/// 默认 ASR 模型的两种选择。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AsrChoice {
+    #[default]
+    Cohere2B,
+    CohereNano,
+}
+
+impl AsrChoice {
+    /// 该选择的模型下载字节数。
+    pub const fn bytes(self) -> u64 {
+        self.spec().bytes
+    }
+
+    const fn spec(self) -> &'static ModelSpec<'static> {
+        match self {
+            Self::Cohere2B => &ASR_MODEL,
+            Self::CohereNano => &ASR_NANO_MODEL,
+        }
+    }
+}
+
+/// 调用方需要区分处理的模型准备错误（`anyhow::Error::downcast_ref`）；其他错误视为普通下载失败。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelError {
+    Cancelled,
+    DiskFull { need_bytes: u64, free_bytes: u64 },
+    Offline(String),
+    Checksum(String),
+}
+
+impl std::fmt::Display for ModelError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cancelled => f.write_str("已取消"),
+            Self::DiskFull {
+                need_bytes,
+                free_bytes,
+            } => write!(
+                f,
+                "磁盘空间不足：需要 {need_bytes} 字节（{:.2} GB），可用 {free_bytes} 字节（{:.2} GB）",
+                *need_bytes as f64 / 1e9,
+                *free_bytes as f64 / 1e9
+            ),
+            Self::Offline(msg) | Self::Checksum(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for ModelError {}
+
+/// 只读查询所选 ASR 模型的已缓存路径；`None` 表示需要下载。
+pub fn cached_asr(choice: AsrChoice) -> Option<PathBuf> {
+    locate_cached(&ModelLocations::current(), choice.spec())
+}
+
+/// 只读查询翻译模型的已缓存路径；`None` 表示需要下载。
+pub fn cached_mt() -> Option<PathBuf> {
+    locate_cached(&ModelLocations::current(), &MT_MODEL)
+}
+
+/// 返回所选 ASR 模型路径，缺失时下载；`report` 进度为该模型的 0..=1。
+pub fn ensure_asr(choice: AsrChoice, cancel: &AtomicBool, report: &Report<'_>) -> Result<PathBuf> {
+    check_cancelled(cancel)?;
+    ensure_one_cached(
+        &ModelLocations::current(),
+        choice.spec(),
+        cancel,
+        report,
+        (0.0, 1.0),
+    )
+}
+
+/// 返回翻译模型路径，缺失时下载；`report` 进度为该模型的 0..=1。
+pub fn ensure_mt(cancel: &AtomicBool, report: &Report<'_>) -> Result<PathBuf> {
+    check_cancelled(cancel)?;
+    ensure_one_cached(
+        &ModelLocations::current(),
+        &MT_MODEL,
+        cancel,
+        report,
+        (0.0, 1.0),
+    )
+}
+
 const MT_MODEL: ModelSpec<'static> = ModelSpec {
     file: "Hy-MT3-1.8B-Q8_0.gguf",
     repo: "tencent/Hy-MT3-1.8B-GGUF",
@@ -278,7 +373,7 @@ fn mt_needed(job: &Job) -> bool {
 
 fn check_cancelled(cancel: &AtomicBool) -> Result<()> {
     if cancel.load(Ordering::Relaxed) {
-        bail!("已取消");
+        return Err(ModelError::Cancelled.into());
     }
     Ok(())
 }
@@ -465,9 +560,10 @@ fn download(
     seg: (f32, f32),
 ) -> Result<NamedTempFile> {
     check_cancelled(cancel)?;
-    if !is_https(spec.url) {
+    if !is_https(spec.url) && !is_test_server(spec.url) {
         bail!("仅支持 HTTPS 模型下载地址：{}", spec.url);
     }
+    check_space(spec.bytes, free_bytes(models_dir))?;
     report(
         &format!("下载{}（约 {:.1} GB）", spec.label, spec.bytes as f64 / 1e9),
         seg.0,
@@ -477,7 +573,16 @@ fn download(
         .suffix(".part")
         .tempfile_in(models_dir)
         .with_context(|| format!("无法在 {} 中创建临时文件", models_dir.display()))?;
-    let mut child = Command::new(CURL)
+    let protocols = if is_test_server(spec.url) {
+        "=http"
+    } else {
+        "=https"
+    };
+    let mut command = Command::new(CURL);
+    if is_test_server(spec.url) {
+        command.args(["--noproxy", "127.0.0.1"]);
+    }
+    let mut child = command
         .arg("--fail")
         .arg("--location")
         .arg("--retry")
@@ -488,9 +593,9 @@ fn download(
         .arg(CONNECT_TIMEOUT)
         // 双保险：连同重定向也只允许 HTTPS
         .arg("--proto")
-        .arg("=https")
+        .arg(protocols)
         .arg("--proto-redir")
-        .arg("=https")
+        .arg(protocols)
         .arg("--silent")
         .arg("--show-error")
         .arg("--output")
@@ -506,11 +611,15 @@ fn download(
         if cancel.load(Ordering::Relaxed) {
             let _ = child.kill();
             let _ = child.wait();
-            bail!("已取消");
+            return Err(ModelError::Cancelled.into());
         }
         match child.try_wait() {
             Ok(Some(status)) => {
                 if !status.success() {
+                    // 23 = 写入失败；下载途中磁盘被占满时报告为空间不足。
+                    if status.code() == Some(23) {
+                        check_space(spec.bytes, free_bytes(models_dir))?;
+                    }
                     return Err(curl_error(spec, status.code(), &mut child));
                 }
                 break;
@@ -553,7 +662,44 @@ fn curl_error(spec: &ModelSpec<'_>, code: Option<i32>, child: &mut Child) -> Err
         msg.push(' ');
         msg.push_str(detail);
     }
+    // 解析/连接失败、超时、传输中断
+    if matches!(code, Some(6 | 7 | 18 | 28 | 35 | 52 | 55 | 56)) {
+        return ModelError::Offline(msg).into();
+    }
     Error::msg(msg)
+}
+
+/// 仅测试构建允许本机明文 HTTP 服务器；发布构建恒为 false。
+fn is_test_server(url: &str) -> bool {
+    cfg!(test) && url.starts_with("http://127.0.0.1:")
+}
+
+/// `dir` 所在卷的可用字节数；无法查询时返回 `None`（不阻止下载）。
+fn free_bytes(dir: &Path) -> Option<u64> {
+    let out = Command::new("/bin/df").arg("-Pk").arg(dir).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_df(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// `df -Pk` 第二行中容量百分比前一列即可用 KiB（文件系统名本身可能含空格）。
+fn parse_df(output: &str) -> Option<u64> {
+    let fields: Vec<&str> = output.lines().nth(1)?.split_whitespace().collect();
+    let capacity = fields.iter().position(|field| field.ends_with('%'))?;
+    let kib: u64 = fields.get(capacity.checked_sub(1)?)?.parse().ok()?;
+    kib.checked_mul(1024)
+}
+
+fn check_space(need_bytes: u64, free: Option<u64>) -> Result<()> {
+    match free {
+        Some(free_bytes) if free_bytes < need_bytes => Err(ModelError::DiskFull {
+            need_bytes,
+            free_bytes,
+        }
+        .into()),
+        _ => Ok(()),
+    }
 }
 
 fn curl_hint(code: Option<i32>) -> &'static str {
@@ -580,18 +726,18 @@ fn finalize(
         .with_context(|| format!("无法读取已下载文件：{}", tmp.path().display()))?
         .len();
     if size != spec.bytes {
-        bail!(
+        return Err(ModelError::Checksum(format!(
             "下载的{}大小不符（期望 {} 字节，实际 {} 字节），模型源可能已变化，请重试",
-            spec.label,
-            spec.bytes,
-            size
-        );
+            spec.label, spec.bytes, size
+        ))
+        .into());
     }
     if !sha256_hex(tmp.path())?.eq_ignore_ascii_case(spec.sha256) {
-        bail!(
+        return Err(ModelError::Checksum(format!(
             "下载的{}校验失败（sha256 不匹配），临时文件已清理，请重试",
             spec.label
-        );
+        ))
+        .into());
     }
     tmp.as_file()
         .sync_data()
@@ -1072,5 +1218,156 @@ mod tests {
             assert_eq!(asr, models.join("asr.gguf"));
             assert!(mt.is_none(), "{mode:?} {source}");
         }
+    }
+
+    /// 本机单次 HTTP 服务：声明 `declared` 字节、实际发送 `body` 后关闭；`hang` 时保持连接。
+    fn serve_once(body: Vec<u8>, declared: usize, hang: bool) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "http://127.0.0.1:{}/m.gguf",
+            listener.local_addr().unwrap().port()
+        );
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0u8; 4096]);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {declared}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(&body);
+            let _ = stream.flush();
+            if hang {
+                thread::sleep(Duration::from_secs(10));
+            }
+        });
+        url
+    }
+
+    /// 下载必须失败，且缓存里不能留下任何可被认作模型的文件（含临时文件）。
+    fn failed_download(url: &str, sha: &str, bytes: u64, cancel: &AtomicBool) -> Error {
+        let dir = tempdir().unwrap();
+        let loc = loc_in(dir.path());
+        let spec = tiny_spec("m.gguf", url, sha, bytes);
+        let err = ensure_one_cached(&loc, &spec, cancel, &sink, (0.0, 1.0)).unwrap_err();
+        assert!(locate_cached(&loc, &spec).is_none());
+        let blobs = repo_cache_dir(&loc.hf_cache, spec.repo).join("blobs");
+        assert_eq!(fs::read_dir(blobs).unwrap().count(), 0);
+        err
+    }
+
+    #[test]
+    fn download_publishes_from_local_server() {
+        let dir = tempdir().unwrap();
+        let content = gguf_bytes(64);
+        let reference = dir.path().join("ref");
+        fs::write(&reference, &content).unwrap();
+        let sha = sha256_hex(&reference).unwrap();
+        let url = serve_once(content.clone(), 64, false);
+        let spec = tiny_spec("m.gguf", &url, &sha, 64);
+        let loc = loc_in(dir.path());
+        let cancel = AtomicBool::new(false);
+        let path = ensure_one_cached(&loc, &spec, &cancel, &sink, (0.0, 1.0)).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), content);
+        assert_eq!(locate_cached(&loc, &spec), Some(path));
+    }
+
+    #[test]
+    fn failed_downloads_leave_nothing_and_are_typed() {
+        let sha = "0".repeat(64);
+        let go = AtomicBool::new(false);
+
+        // 传输中断
+        let url = serve_once(gguf_bytes(32), 64, false);
+        let err = failed_download(&url, &sha, 64, &go);
+        assert!(
+            matches!(err.downcast_ref(), Some(ModelError::Offline(_))),
+            "{err}"
+        );
+
+        // 服务器完整发送了过短的文件
+        let url = serve_once(gguf_bytes(32), 32, false);
+        let err = failed_download(&url, &sha, 64, &go);
+        assert!(
+            matches!(err.downcast_ref(), Some(ModelError::Checksum(_))),
+            "{err}"
+        );
+
+        // sha256 不匹配
+        let url = serve_once(gguf_bytes(64), 64, false);
+        let err = failed_download(&url, &sha, 64, &go);
+        assert!(
+            matches!(err.downcast_ref(), Some(ModelError::Checksum(_))),
+            "{err}"
+        );
+
+        // 下载途中取消
+        let url = serve_once(gguf_bytes(32), 64, true);
+        let cancel = AtomicBool::new(false);
+        let err = thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(600));
+                cancel.store(true, Ordering::Relaxed);
+            });
+            failed_download(&url, &sha, 64, &cancel)
+        });
+        assert_eq!(err.downcast_ref(), Some(&ModelError::Cancelled), "{err}");
+        assert_eq!(err.to_string(), "已取消");
+
+        // 磁盘不足：声明一个任何磁盘都放不下的大小，不会发起请求
+        let huge = 1u64 << 60;
+        let err = failed_download("https://invalid.test/m.gguf", &sha, huge, &go);
+        let Some(&ModelError::DiskFull {
+            need_bytes,
+            free_bytes,
+        }) = err.downcast_ref()
+        else {
+            panic!("{err}");
+        };
+        assert_eq!(need_bytes, huge);
+        assert!(
+            err.to_string().contains(&format!("需要 {huge} 字节")),
+            "{err}"
+        );
+        assert!(
+            err.to_string().contains(&format!("可用 {free_bytes} 字节")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn free_space_parsing_and_check() {
+        let out = "Filesystem 1024-blocks Used Available Capacity Mounted on\nmap auto_home 10 4 6 40% /a b\n";
+        assert_eq!(parse_df(out), Some(6 * 1024));
+        assert_eq!(parse_df("garbage"), None);
+        assert!(free_bytes(Path::new("/")).is_some_and(|free| free > 0));
+        assert!(check_space(10, Some(10)).is_ok());
+        assert!(check_space(10, None).is_ok());
+        assert!(check_space(10, Some(9)).is_err());
+    }
+
+    #[test]
+    fn nano_only_never_requests_2b() {
+        assert_eq!(AsrChoice::default(), AsrChoice::Cohere2B);
+        assert_eq!(AsrChoice::CohereNano.bytes(), 504_498_240);
+        let dir = tempdir().unwrap();
+        let loc = loc_in(dir.path());
+        fs::create_dir_all(loc.legacy_dir()).unwrap();
+        let nano = loc.legacy_dir().join(ASR_NANO_MODEL.file);
+        fs::File::create(&nano)
+            .unwrap()
+            .set_len(ASR_NANO_MODEL.bytes)
+            .unwrap();
+        let cancel = AtomicBool::new(false);
+        let spec = AsrChoice::CohereNano.spec();
+        assert_eq!(
+            ensure_one_cached(&loc, spec, &cancel, &sink, (0.0, 1.0)).unwrap(),
+            nano
+        );
+        assert!(locate_cached(&loc, AsrChoice::Cohere2B.spec()).is_none());
+        assert!(!repo_cache_dir(&loc.hf_cache, ASR_MODEL.repo).exists());
+        assert!(ASR_NANO_MODEL.url.ends_with(&format!(
+            "{}/resolve/{}/{}",
+            ASR_NANO_MODEL.repo, ASR_NANO_MODEL.revision, ASR_NANO_MODEL.file
+        )));
     }
 }

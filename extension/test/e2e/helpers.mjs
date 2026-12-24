@@ -55,13 +55,13 @@ export function trackHosts(root) {
       if (tree.has(row.ppid) && !tree.has(row.pid)) {
         tree.add(row.pid);
         grew = true;
-        if (row.command.includes(HOST)) hostPids.add(row.pid);
+        if (row.command.includes(HOST) || row.command.includes("fake/host.mjs")) hostPids.add(row.pid);
       }
     }
   }
 }
 
-export async function launch(name, { dataDir, origin, flags = [], beforeLoad, headed = false }) {
+export async function launch(name, { dataDir, origin, host = HOST, flags = [], beforeLoad, headed = false }) {
   const profile = path.join(tmp, name);
   fs.mkdirSync(path.join(profile, "NativeMessagingHosts"), { recursive: true });
   if (origin) {
@@ -70,7 +70,7 @@ export async function launch(name, { dataDir, origin, flags = [], beforeLoad, he
       JSON.stringify({
         name: "com.easytitle.host",
         description: "EasyTitle web subtitles",
-        path: HOST,
+        path: host,
         type: "stdio",
         allowed_origins: [origin],
       }),
@@ -148,4 +148,36 @@ export async function cleanup() {
   await Promise.all(browsers.map((b) => b.close().catch(() => b.child.kill("SIGKILL"))));
   for (const pid of hostPids) if (alive(pid)) process.kill(pid, "SIGKILL");
   fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+}
+
+export async function attach(browser, targetId) {
+  const { sessionId } = await browser.send("Target.attachToTarget", { targetId, flatten: true });
+  const contexts = [];
+  browser.listeners.add((msg) => {
+    if (msg.sessionId === sessionId && msg.method === "Runtime.executionContextCreated") contexts.push(msg.params.context);
+  });
+  await browser.send("Runtime.enable", {}, sessionId);
+  async function evaluate(expression, { isolated = false, gesture = false } = {}) {
+    const context = isolated ? contexts.findLast((c) => c.auxData?.type === "isolated" && c.origin.includes(ID)) : null;
+    if (isolated && !context) throw new Error("no content script context");
+    const { result, exceptionDetails } = await browser.send(
+      "Runtime.evaluate",
+      { expression, returnByValue: true, awaitPromise: true, userGesture: gesture, contextId: context?.id },
+      sessionId,
+    );
+    if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
+    return result.value;
+  }
+  return { sessionId, evaluate };
+}
+
+export const targets = async (browser) => (await browser.send("Target.getTargets", { filter: [{}] })).targetInfos;
+
+export async function findTarget(browser, type, match) {
+  let found;
+  await until(`${type} target`, async () => {
+    found = (await targets(browser)).find((t) => t.type === type && match(t.url));
+    return Boolean(found);
+  });
+  return found;
 }

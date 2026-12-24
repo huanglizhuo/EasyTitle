@@ -8,15 +8,68 @@
 <body>
   <main>
     <h1>EasyTitle 网页字幕</h1>
+    <p id="notice" hidden>声音和字幕只在本机处理；请只对有权观看的内容使用。</p>
     <div role="status" aria-live="polite">
       <p id="title">正在连接 EasyTitle…</p>
       <p id="hint"></p>
     </div>
     <button type="button" id="toggle" hidden>开启字幕</button>
-    <p id="subtitle" role="status" aria-live="polite"></p>
     <button type="button" id="retry" hidden>重试</button>
     <a id="releases" href="https://github.com/huanglizhuo/EasyTitle/releases" target="_blank" rel="noreferrer" hidden>打开 Releases</a>
+    <div role="status" aria-live="polite">
+      <p id="subtitle"></p>
+      <p id="warning"></p>
+    </div>
+    <button type="button" id="action" class="secondary" hidden></button>
+    <div id="behind" class="card" role="status" hidden>
+      <p>字幕暂时落后</p>
+      <button type="button" id="nano" class="secondary">切换到 nano</button>
+    </div>
+    <section id="models" class="card" aria-labelledby="models-title" hidden>
+      <p id="models-title" role="status"></p>
+      <ul id="models-items"></ul>
+      <progress id="models-progress" aria-label="模型下载进度"></progress>
+      <p id="models-text"></p>
+      <button type="button" id="models-button"></button>
+    </section>
+    <form id="settings" hidden>
+      <label>字幕语言 <select name="target"></select></label>
+      <label>内容
+        <select name="mode">
+          <option value="bilingual">双语</option>
+          <option value="translation">译文</option>
+          <option value="original">原文</option>
+        </select>
+      </label>
+      <details>
+        <summary>更多</summary>
+        <label>视频语言 <select name="source"></select></label>
+        <p class="note">语言判断有误时，可手动指定视频语言。</p>
+        <label>识别模型
+          <select name="asr">
+            <option value="2b">Cohere 2B（默认）· 2.31 GB</option>
+            <option value="nano">Cohere nano · 0.50 GB</option>
+          </select>
+        </label>
+        <label>字号
+          <select name="size">
+            <option value="small">小</option>
+            <option value="medium">中</option>
+            <option value="large">大</option>
+          </select>
+        </label>
+        <label>背景透明度 <input type="range" name="transparency" min="0" max="100" step="10"></label>
+        <label>上下位置 <input type="range" name="position" min="0" max="70" step="5"></label>
+        <label>双语顺序
+          <select name="order">
+            <option value="translation">译文在上</option>
+            <option value="original">原文在上</option>
+          </select>
+        </label>
+      </details>
+    </form>
   </main>
+  <script src="settings.js"></script>
   <script type="module" src="popup.js"></script>
 </body>
 </html>

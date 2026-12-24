@@ -25,7 +25,7 @@ use gpui::{
     WindowOptions, anchored, deferred, div, prelude::*, px, relative, rgb, rgba, size,
 };
 use gpui_platform::application;
-use tr_core::{DEFAULT_ASR_BYTES, DEFAULT_MT_BYTES, Format, Job, Mode, SOURCES, TARGETS};
+use tr_core::{AsrChoice, DEFAULT_MT_BYTES, Format, Job, Mode, SOURCES, TARGETS};
 
 // 品牌色:暖白底色，湛青点缀。
 const BG: u32 = 0xF7F4EF;
@@ -49,6 +49,8 @@ const MEDIA_EXTS: &[&str] = &[
     "ogg", "opus", "aiff", "aif",
 ];
 const DEFAULT_ASR: &str = "默认 · Cohere Transcribe 2 (2B) · Q8_0";
+const NANO_ASR: &str = "默认 · Cohere Transcribe 2 (nano) · Q8_0";
+const ASR_CHOICES: [AsrChoice; 2] = [AsrChoice::Cohere2B, AsrChoice::CohereNano];
 const DEFAULT_MT: &str = "默认 · Hy-MT3-1.8B · Q8_0";
 const DOWNLOAD_HINT: &str =
     "默认模型与 Hugging Face 共享缓存目录，已有模型自动复用，也可选本地 GGUF。";
@@ -132,6 +134,7 @@ struct AppView {
     menu_close_guard: bool,
     advanced: bool,
     browser_error: Option<String>,
+    asr_choice: AsrChoice,
     asr_model: Option<PathBuf>,
     mt_model: Option<PathBuf>,
     output_dir: Option<PathBuf>,
@@ -180,6 +183,7 @@ impl AppView {
             menu_close_guard: false,
             advanced: false,
             browser_error: None,
+            asr_choice: initial_asr_choice(),
             asr_model: None,
             mt_model: None,
             output_dir: None,
@@ -366,6 +370,7 @@ impl AppView {
         } else {
             self.asr_concurrency
         };
+        let asr_choice = self.asr_choice;
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = Some(cancel.clone());
         self.cancel_requested = false;
@@ -373,7 +378,7 @@ impl AppView {
         let (tx, rx) = mpsc::channel::<Msg>();
         self.worker = Some(thread::spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                run_batch(jobs, concurrency, cancel.clone(), tx.clone())
+                run_batch(jobs, asr_choice, concurrency, cancel.clone(), tx.clone())
             }));
             match result {
                 Ok(Ok(())) => {}
@@ -403,7 +408,7 @@ impl AppView {
             .as_ref()
             .and_then(|path| path.metadata().ok())
             .map(|metadata| metadata.len())
-            .unwrap_or(DEFAULT_ASR_BYTES);
+            .unwrap_or(self.asr_choice.bytes());
         tr_core::sys_mem::recommended_asr_concurrency(bytes, false)
     }
 
@@ -489,6 +494,32 @@ impl AppView {
         if i <= 3 {
             this.asr_concurrency = i;
         }
+    }
+
+    fn pick_asr_choice(this: &mut Self, i: usize, _cx: &mut Context<Self>) {
+        if this.onboarding.as_ref().is_some_and(|ob| ob.downloading) {
+            return;
+        }
+        if let Some(choice) = ASR_CHOICES.get(i) {
+            this.asr_choice = *choice;
+        }
+    }
+
+    fn asr_choice_control(&mut self, cx: &mut Context<Self>) -> Div {
+        let selected = ASR_CHOICES
+            .iter()
+            .position(|c| *c == self.asr_choice)
+            .unwrap_or(0);
+        Self::control_col(
+            "识别模型档位",
+            self.segmented(
+                "asr-choice-seg",
+                &["2B（默认）· 2.31 GB", "nano（更快更省内存）· 0.50 GB"],
+                selected,
+                Self::pick_asr_choice,
+                cx,
+            ),
+        )
     }
 
     fn open_asr(this: &mut Self, cx: &mut Context<Self>) {
@@ -658,8 +689,8 @@ impl AppView {
             return;
         }
         let need_mt = ob.include_mt;
-        let state = tr_core::default_models_state();
-        if state.asr_ready && (!need_mt || state.mt_ready) {
+        let choice = self.asr_choice;
+        if tr_core::cached_asr(choice).is_some() && (!need_mt || tr_core::cached_mt().is_some()) {
             let _ = tr_core::complete_onboarding();
             self.onboarding = None;
             cx.notify();
@@ -674,10 +705,10 @@ impl AppView {
                 let _ = tx.send(ModelMsg::Progress(stage.to_string(), progress));
             };
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                tr_core::ensure_default_models(need_mt, &worker_cancel, &report)
+                ensure_chosen_models(choice, need_mt, &worker_cancel, &report)
             }))
             .map_err(|panic| panic_message(&panic))
-            .and_then(|r| r.map_err(|err| format!("{err:#}")));
+            .and_then(|r| r);
             let _ = tx.send(ModelMsg::Done(result));
         }));
 
@@ -731,7 +762,8 @@ impl AppView {
     }
 
     fn onboarding_view(&mut self, cx: &mut Context<Self>) -> Div {
-        let state = tr_core::default_models_state();
+        let asr_ready = tr_core::cached_asr(self.asr_choice).is_some();
+        let mt_ready = tr_core::cached_mt().is_some();
         let (downloading, cancelling, include_mt, progress, stage, error) = match &self.onboarding {
             Some(ob) => (
                 ob.downloading,
@@ -743,10 +775,10 @@ impl AppView {
             ),
             None => return div(),
         };
-        let need_asr = !state.asr_ready;
-        let need_mt = include_mt && !state.mt_ready;
-        let remaining_bytes =
-            (if need_asr { DEFAULT_ASR_BYTES } else { 0 }) + (if need_mt { DEFAULT_MT_BYTES } else { 0 });
+        let need_asr = !asr_ready;
+        let need_mt = include_mt && !mt_ready;
+        let remaining_bytes = (if need_asr { self.asr_choice.bytes() } else { 0 })
+            + (if need_mt { DEFAULT_MT_BYTES } else { 0 });
         let pct = (progress * 100.).round() as u32;
         let go_label = if remaining_bytes == 0 {
             "完成，开始使用".to_owned()
@@ -812,16 +844,20 @@ impl AppView {
             .border_color(rgb(BORDER))
             .child(model_row(
                 "语音识别模型",
-                "Cohere Transcribe 2 · Q8_0 · 识别音频中的人声",
-                state.asr_ready,
+                match self.asr_choice {
+                    AsrChoice::Cohere2B => "Cohere Transcribe 2 (2B) · Q8_0 · 识别音频中的人声",
+                    AsrChoice::CohereNano => "Cohere Transcribe 2 (nano) · Q8_0 · 识别音频中的人声",
+                },
+                asr_ready,
                 need_asr,
-            ));
+            ))
+            .child(self.asr_choice_control(cx));
 
-        if !state.mt_ready {
+        if !mt_ready {
             card = card.child(div().h(px(1.)).bg(rgb(BORDER))).child(model_row(
                 "翻译模型",
                 "Hy-MT3-1.8B · Q8_0 · 译文与双语字幕所需",
-                state.mt_ready,
+                mt_ready,
                 need_mt,
             ));
             let toggle = div()
@@ -1452,9 +1488,16 @@ impl AppView {
                         .text_color(rgb(TEXT_FAINT))
                         .child(concurrency_hint),
                 )
+                .child(self.asr_choice_control(cx))
                 .child(self.setting_row(
                     ("asr-pick", "asr-reset", "识别模型"),
-                    file_label(self.asr_model.as_deref(), DEFAULT_ASR),
+                    file_label(
+                        self.asr_model.as_deref(),
+                        match self.asr_choice {
+                            AsrChoice::Cohere2B => DEFAULT_ASR,
+                            AsrChoice::CohereNano => NANO_ASR,
+                        },
+                    ),
                     self.asr_model.is_some(),
                     Self::open_asr,
                     Self::reset_asr,
@@ -1866,8 +1909,39 @@ fn panic_message(panic: &Box<dyn Any + Send>) -> String {
     }
 }
 
+/// The choice is not saved: someone who only has nano must not be sent back to
+/// downloading 2B after a restart.
+fn initial_asr_choice() -> AsrChoice {
+    ASR_CHOICES
+        .into_iter()
+        .find(|choice| tr_core::cached_asr(*choice).is_some())
+        .unwrap_or_default()
+}
+
+/// Onboarding download: the chosen ASR model, then optionally MT, as one progress bar.
+fn ensure_chosen_models(
+    choice: AsrChoice,
+    need_mt: bool,
+    cancel: &AtomicBool,
+    report: &tr_core::Report<'_>,
+) -> Result<(), String> {
+    let asr_end = if need_mt {
+        choice.bytes() as f32 / (choice.bytes() + DEFAULT_MT_BYTES) as f32
+    } else {
+        1.0
+    };
+    tr_core::ensure_asr(choice, cancel, &|t, p| report(t, p * asr_end))
+        .map_err(|err| format!("{err:#}"))?;
+    if need_mt {
+        tr_core::ensure_mt(cancel, &|t, p| report(t, asr_end + p * (1.0 - asr_end)))
+            .map_err(|err| format!("{err:#}"))?;
+    }
+    Ok(())
+}
+
 fn run_batch(
     jobs: Vec<(usize, Job)>,
+    asr_choice: AsrChoice,
     asr_concurrency: usize,
     cancel: Arc<AtomicBool>,
     tx: mpsc::Sender<Msg>,
@@ -1885,11 +1959,20 @@ fn run_batch(
         return Ok(());
     }
 
+    let ids: Vec<usize> = active.iter().map(|(id, _)| *id).collect();
     let report_models = |stage: &str, progress: f32| {
-        for (id, _) in &active {
+        for id in &ids {
             let _ = tx.send(Msg::Progress(*id, stage.to_string(), progress * 0.1));
         }
     };
+    // A custom GGUF wins over the choice; 2B stays `None`, the default path in core.
+    if asr_choice == AsrChoice::CohereNano && active[0].1.asr_model.is_none() {
+        let path = tr_core::ensure_asr(asr_choice, &cancel, &report_models)
+            .map_err(|err| format!("模型准备失败：{err:#}"))?;
+        for (_, job) in &mut active {
+            job.asr_model = Some(path.clone());
+        }
+    }
     let (asr_model, mt_model) = tr_core::ensure_models(&active[0].1, &cancel, &report_models)
         .map_err(|err| format!("模型准备失败：{err:#}"))?;
 

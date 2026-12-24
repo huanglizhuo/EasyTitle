@@ -53,7 +53,17 @@ test("forged hook messages are rejected", () => {
 });
 
 test("popup subtitle text", () => {
-  const active = { tabId: 1, phase: "idle", processed: [[0, 205000]] };
-  assert.deepEqual(subtitleView({ active, notes: {} }, 1), { on: true, button: "关闭字幕", text: "字幕已准备好 · 已准备到 03:25" });
-  assert.deepEqual(subtitleView({ active, notes: { 2: "moved" } }, 2), { on: false, button: "开启字幕", text: "已在另一个标签页开启字幕" });
+  const active = { tabId: 1, phase: "idle", preparedMs: 205000 };
+  const show = (state, tab) => {
+    const { on, button, text } = subtitleView(state, tab);
+    return { on, button, text };
+  };
+  assert.deepEqual(show({ active }, 1), { on: true, button: "关闭字幕", text: "播放器缓冲 · 已准备到 03:25" });
+  assert.deepEqual(show({ active, notes: { 2: "moved" } }, 2), { on: false, button: "开启字幕", text: "已在另一个标签页开启字幕" });
+  assert.equal(show({ active: { ...active, preparedMs: null } }, 1).text, "播放器缓冲 · 正在识别…");
+  for (const [phase, text, action] of [["novideo", "请先播放视频", "重新检测"], ["reload", "刷新页面后可提前生成字幕", "刷新"], ["drm", "该视频受版权保护，无法生成字幕", "知道了"]]) {
+    const v = subtitleView({ active: { tabId: 1, phase } }, 1);
+    assert.deepEqual([v.text, v.action], [text, action]);
+  }
+  assert.equal(subtitleView({ active: { ...active, behind: true } }, 1).behind, true);
 });

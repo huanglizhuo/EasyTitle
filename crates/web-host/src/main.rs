@@ -4,8 +4,10 @@
 mod audio;
 mod children;
 mod chunk;
+mod models;
 mod pipeline;
 mod protocol;
+mod translate;
 
 use std::{
     fs::{self, File, TryLockError},
@@ -13,7 +15,6 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::AtomicBool,
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
     thread,
@@ -21,8 +22,11 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use pipeline::{Recognize, Session};
+use models::{Downloads, Model, Models};
+use pipeline::{Options, Recognize, Session};
 use protocol::{HOST_VERSION, Incoming, Outgoing, PROTOCOL, read_frame, write_frame};
+use tr_core::AsrChoice;
+use translate::Translator;
 
 const IDLE_EXIT: Duration = Duration::from_secs(5 * 60);
 const TICK: Duration = Duration::from_millis(100);
@@ -33,13 +37,16 @@ pub enum Event {
     Input(Option<io::Result<Vec<u8>>>),
     Audio(u64, audio::Output),
     Asr(u64, anyhow::Result<Vec<tr_core::Cue>>),
+    Translated(u64, Result<String, translate::Failure>),
+    Download(u64, models::Progress),
 }
 
 struct Config {
     ffmpeg: PathBuf,
     data_dir: PathBuf,
     /// `None` when the model is not installed. Never downloads.
-    recognizer: fn() -> Option<Recognize>,
+    recognizer: fn(AsrChoice) -> Option<Recognize>,
+    models: Models,
 }
 
 fn main() -> Result<()> {
@@ -77,27 +84,15 @@ fn main() -> Result<()> {
         ffmpeg: tr_core::resolve_bin("ffmpeg"),
         data_dir: dir,
         recognizer,
+        models: Models::installed(),
     };
     serve(rx, tx, &mut io::stdout().lock(), busy, IDLE_EXIT, &config)?;
     Ok(())
 }
 
-fn recognizer() -> Option<Recognize> {
-    if !tr_core::default_models_state().asr_ready {
-        return None;
-    }
-    // Cached, so this only looks the path up.
-    let job = tr_core::Job {
-        input: PathBuf::new(),
-        source: "auto".into(),
-        target: "zh".into(),
-        mode: tr_core::Mode::Original,
-        format: tr_core::Format::Srt,
-        output_dir: None,
-        asr_model: None,
-        mt_model: None,
-    };
-    let (model, _) = tr_core::ensure_models(&job, &AtomicBool::new(false), &|_, _| {}).ok()?;
+fn recognizer(asr: AsrChoice) -> Option<Recognize> {
+    // Cached paths only: a session never starts a download.
+    let model = tr_core::cached_asr(asr)?;
     Some(Arc::new(move |wav, lang, cancel| {
         tr_core::recognize::recognize_wav(wav, &model, lang, cancel, &|_, _| {})
     }))
@@ -115,13 +110,17 @@ fn serve(
 ) -> io::Result<()> {
     let mut idle_since = Instant::now();
     let mut session: Option<Session> = None;
+    // Both end their threads and children when this function returns.
+    let translator = Translator::spawn(config.data_dir.clone(), events.clone());
+    let mut downloads = Downloads::new(config.models.clone(), events.clone());
+    let mut server_stopped = false;
     let mut greeted = false;
     let mut version_mismatch = false;
     let mut out = Vec::new();
     // Taken off the queue while gathering audio; handled next.
     let mut pending = None;
     loop {
-        let wait = if session.is_some() {
+        let wait = if session.is_some() || downloads.active() {
             TICK
         } else {
             (idle_since + idle).saturating_duration_since(Instant::now())
@@ -142,9 +141,24 @@ fn serve(
                         greeted = !version_mismatch;
                         out.push(hello_reply(version_mismatch));
                     }
+                    Ok(Incoming::Models { action, asr, mode }) if greeted => {
+                        match downloads.request(&action, asr.as_deref(), mode.as_deref()) {
+                            Some(reply) => out.push(reply),
+                            None => {
+                                out.push(Outgoing::error("BAD_MESSAGE", false, "invalid models"))
+                            }
+                        }
+                    }
                     Ok(message) if greeted => {
                         let had = session.is_some();
-                        handle(message, &mut session, &events, config, &mut out);
+                        handle(
+                            message,
+                            &mut session,
+                            &translator,
+                            &events,
+                            config,
+                            &mut out,
+                        );
                         if had && session.is_none() {
                             idle_since = Instant::now();
                         }
@@ -187,13 +201,33 @@ fn serve(
                     s.recognised(id, result, &mut out);
                 }
             }
+            Ok(Event::Translated(id, result)) => {
+                if let Some(s) = &mut session {
+                    s.translated(id, result, &mut out);
+                }
+            }
+            Ok(Event::Download(id, progress)) => {
+                let was = downloads.active();
+                out.extend(downloads.progress(id, progress));
+                if was && !downloads.active() && session.is_none() {
+                    idle_since = Instant::now();
+                }
+            }
             Err(RecvTimeoutError::Timeout) => {
                 if session.is_none() && idle_since.elapsed() >= idle {
-                    return Ok(());
+                    if !downloads.active() {
+                        return Ok(());
+                    }
+                    // Kept alive by a download: the server still goes.
+                    if !server_stopped {
+                        translator.stop_server();
+                        server_stopped = true;
+                    }
                 }
             }
         }
         if let Some(s) = &mut session {
+            server_stopped = false;
             s.tick(&mut out);
             if s.failed {
                 session = None;
@@ -229,43 +263,59 @@ fn hello_reply(version_mismatch: bool) -> Outgoing {
 fn handle(
     message: Incoming,
     session: &mut Option<Session>,
+    translator: &Translator,
     events: &Sender<Event>,
     config: &Config,
     out: &mut Vec<Outgoing>,
 ) {
     let mut bad = |what| out.push(Outgoing::error("BAD_MESSAGE", false, what));
     let time = |ms: f64| ms.is_finite() && ms.abs() <= 1e10;
+    let asr_model = |asr: AsrChoice| (config.recognizer)(asr);
+    let mt_missing = |source: &str, target: &str, translate: bool| {
+        translate && source != target && !(config.models.ready)(Model::Mt)
+    };
     match message {
-        Incoming::Hello { .. } => {}
+        Incoming::Hello { .. } | Incoming::Models { .. } => {}
         Incoming::Start {
             session: id,
             source,
             duration_ms,
+            asr,
+            target,
+            mode,
         } => {
-            if id.is_empty()
-                || id.len() > 128
-                || !tr_core::SOURCES.iter().any(|(code, _)| *code == source)
-            {
+            let (Some(source), Some(asr), Some(target), Some(translate)) = (
+                code_of(tr_core::SOURCES, &source),
+                models::asr_choice(asr.as_deref()),
+                code_of(tr_core::TARGETS, target.as_deref().unwrap_or("zh")),
+                models::translates(mode.as_deref()),
+            ) else {
+                return bad("invalid start");
+            };
+            if id.is_empty() || id.len() > 128 {
                 return bad("invalid start");
             }
             // Ends the previous one before anything new is spawned.
             *session = None;
-            let Some(recognize) = (config.recognizer)() else {
-                out.push(Outgoing::session_error(
-                    &id,
-                    "MODEL_MISSING",
-                    "the speech model is not installed",
-                ));
+            let recognize = asr_model(asr).filter(|_| !mt_missing(source, target, translate));
+            let Some(recognize) = recognize else {
+                out.push(model_missing(&id));
                 return;
             };
-            let duration = duration_ms.filter(|&d| time(d) && d > 0.0);
-            match Session::new(
-                id.clone(),
+            let options = Options {
+                id: id.clone(),
                 source,
-                duration,
+                target,
+                translate,
+                asr,
+                duration_ms: duration_ms.filter(|&d| time(d) && d > 0.0),
+            };
+            match Session::new(
+                options,
                 config.ffmpeg.clone(),
                 config.data_dir.clone(),
                 recognize,
+                translator.sender(),
                 events.clone(),
             ) {
                 Ok(new) => *session = Some(new),
@@ -278,6 +328,49 @@ fn handle(
                     ));
                 }
             }
+        }
+        Incoming::Configure {
+            session: id,
+            asr,
+            source,
+            target,
+            mode,
+        } => {
+            let Some(current) = session.as_mut().filter(|s| s.id == id) else {
+                return;
+            };
+            let asr = match asr {
+                Some(a) => models::asr_choice(Some(&a)),
+                None => Some(current.asr),
+            };
+            let source = match source {
+                Some(s) => code_of(tr_core::SOURCES, &s),
+                None => Some(current.source),
+            };
+            let target = match target {
+                Some(t) => code_of(tr_core::TARGETS, &t),
+                None => Some(current.target),
+            };
+            let translate = match mode {
+                Some(m) => models::translates(Some(&m)),
+                None => Some(current.translate),
+            };
+            let (Some(asr), Some(source), Some(target), Some(translate)) =
+                (asr, source, target, translate)
+            else {
+                return bad("invalid configure");
+            };
+            // All or nothing: a missing model leaves the session as it was.
+            let recognize = (asr != current.asr).then(|| asr_model(asr));
+            if matches!(recognize, Some(None)) || mt_missing(source, target, translate) {
+                out.push(model_missing(&id));
+                return;
+            }
+            if let Some(Some(recognize)) = recognize {
+                current.set_asr(asr, recognize);
+            }
+            current.set_source(source);
+            current.set_translation(target, translate, out);
         }
         Incoming::Media {
             session: id,
@@ -317,6 +410,14 @@ fn handle(
             }
         }
     }
+}
+
+fn code_of(list: &[(&'static str, &str)], code: &str) -> Option<&'static str> {
+    list.iter().map(|(c, _)| *c).find(|c| *c == code)
+}
+
+fn model_missing(session: &str) -> Outgoing {
+    Outgoing::session_error(session, "MODEL_MISSING", "a model is not installed")
 }
 
 /// Standard base64 with padding.
@@ -369,7 +470,11 @@ mod tests {
         Config {
             ffmpeg: "/nonexistent/ffmpeg".into(),
             data_dir: "/nonexistent".into(),
-            recognizer: || None,
+            recognizer: |_| None,
+            models: Models {
+                ready: Arc::new(|_| true),
+                ensure: Arc::new(|_, _, _| Ok(())),
+            },
         }
     }
 
@@ -486,7 +591,7 @@ mod tests {
     #[test]
     fn invalid_numbers_and_base64_in_a_session() {
         let config = Config {
-            recognizer: || Some(Arc::new(|_, _, _| Ok(Vec::new()))),
+            recognizer: |_| Some(Arc::new(|_, _, _| Ok(Vec::new()))),
             ..no_model()
         };
         let (tx, rx) = mpsc::channel();
@@ -509,6 +614,92 @@ mod tests {
         let got = replies(&out);
         let errors = got.iter().filter(|r| r["code"] == "BAD_MESSAGE").count();
         assert_eq!(errors, 4, "{got:?}");
+    }
+
+    fn converse(config: &Config, messages: &[&str]) -> Vec<Value> {
+        let (tx, rx) = mpsc::channel();
+        for m in [HELLO].iter().chain(messages) {
+            tx.send(Event::Input(Some(Ok(m.as_bytes().to_vec()))))
+                .unwrap();
+        }
+        tx.send(Event::Input(None)).unwrap();
+        let mut out = Vec::new();
+        serve(rx, tx, &mut out, false, LONG, config).unwrap();
+        replies(&out)
+    }
+
+    #[test]
+    fn start_and_configure_need_their_models() {
+        // Only the 2B speech model is installed.
+        let config = Config {
+            recognizer: |asr| {
+                (asr == AsrChoice::Cohere2B)
+                    .then(|| -> Recognize { Arc::new(|_, _, _| Ok(Vec::new())) })
+            },
+            models: Models {
+                ready: Arc::new(|m| m != Model::Mt),
+                ensure: Arc::new(|_, _, _| Ok(())),
+            },
+            ..no_model()
+        };
+        let got = converse(
+            &config,
+            &[
+                r#"{"type":"start","session":"a","source":"en"}"#,
+                r#"{"type":"start","session":"b","source":"en","mode":"original","asr":"nano"}"#,
+                r#"{"type":"start","session":"c","source":"zh","target":"zh"}"#,
+                r#"{"type":"start","session":"d","source":"en","mode":"original"}"#,
+                r#"{"type":"configure","session":"d","mode":"bilingual"}"#,
+                r#"{"type":"configure","session":"d","asr":"nano"}"#,
+                r#"{"type":"configure","session":"d","target":"xx"}"#,
+                r#"{"type":"configure","session":"d","source":"zh","mode":"translation"}"#,
+                r#"{"type":"configure","session":"old","asr":"7b"}"#,
+                r#"{"type":"models","action":"status","asr":"7b"}"#,
+                r#"{"type":"models","action":"status","asr":"2b","mode":"original"}"#,
+            ],
+        );
+        let got: Vec<&Value> = got.iter().filter(|r| r["type"] != "status").collect();
+        let summary: Vec<String> = got
+            .iter()
+            .map(|r| {
+                let what = r["code"].as_str().or(r["type"].as_str()).unwrap();
+                format!("{what} {}", r["session"].as_str().unwrap_or(""))
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                "hello ",
+                "MODEL_MISSING a",
+                "MODEL_MISSING b",
+                "MODEL_MISSING d",
+                "MODEL_MISSING d",
+                "BAD_MESSAGE ",
+                "BAD_MESSAGE ",
+                "models ",
+            ]
+        );
+        assert_eq!(got[7]["state"], "ready");
+        assert_eq!(got[7]["items"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn disconnecting_cancels_a_download() {
+        let config = Config {
+            models: Models {
+                ready: Arc::new(|_| false),
+                ensure: Arc::new(|_, cancel, _| {
+                    while !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Ok(())
+                }),
+            },
+            ..no_model()
+        };
+        // Returns only if EOF sets the flag and the thread is joined.
+        let got = converse(&config, &[r#"{"type":"models","action":"download"}"#]);
+        assert_eq!(got[1]["state"], "downloading");
     }
 
     #[test]

@@ -5396,6 +5396,7 @@ name = "web-host"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "core-foundation-sys",
  "serde",
  "serde_json",
  "tempfile",

@@ -10,6 +10,6 @@
   "action": { "default_popup": "popup.html" },
   "content_scripts": [
     { "matches": ["http://*/*", "https://*/*"], "js": ["hook.js"], "run_at": "document_start", "all_frames": true, "world": "MAIN" },
-    { "matches": ["http://*/*", "https://*/*"], "js": ["pick.js", "cues.js", "overlay.js", "content.js"], "run_at": "document_start", "all_frames": true }
+    { "matches": ["http://*/*", "https://*/*"], "js": ["pick.js", "cues.js", "settings.js", "overlay.js", "content.js"], "run_at": "document_start", "all_frames": true }
   ]
 }

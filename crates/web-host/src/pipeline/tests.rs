@@ -9,13 +9,14 @@ struct Rig {
     events: mpsc::Receiver<Event>,
     out: Vec<Outgoing>,
     languages: Arc<Mutex<Vec<String>>>,
+    work: mpsc::Receiver<Work>,
     _data: tempfile::TempDir,
 }
 
 /// A session whose recogniser is `text(call)`: cues as (start, end, text) in
 /// ms, or an error.
 fn rig(
-    source: &str,
+    source: &'static str,
     text: impl Fn(usize) -> Option<Vec<(u64, u64, &'static str)>> + Send + Sync + 'static,
 ) -> Rig {
     let (tx, events) = mpsc::channel();
@@ -48,13 +49,21 @@ fn rig(
             })
             .collect())
     });
+    let (translator, work) = mpsc::channel();
+    let options = Options {
+        id: "s".into(),
+        source,
+        target: "zh",
+        translate: true,
+        asr: AsrChoice::Cohere2B,
+        duration_ms: None,
+    };
     let session = Session::new(
-        "s".into(),
-        source.into(),
-        None,
+        options,
         "/usr/bin/true".into(),
         data.path().into(),
         recognize,
+        translator,
         tx,
     )
     .unwrap();
@@ -63,6 +72,7 @@ fn rig(
         events,
         out: Vec::new(),
         languages,
+        work,
         _data: data,
     }
 }
@@ -350,4 +360,265 @@ fn status_reports_phase_and_merged_ranges_at_most_once_a_second() {
     rig.session.status_at -= Duration::from_secs(1);
     rig.session.tick(&mut rig.out);
     assert_eq!(status(&mut rig.out), [("idle", vec![(0, 8000)])]);
+}
+
+impl Rig {
+    /// The sentence sent to the translator by the next tick, if any.
+    fn request(&mut self) -> Option<Request> {
+        self.session.tick(&mut self.out);
+        match self.work.try_recv() {
+            Ok(Work::Translate(request)) => Some(request),
+            _ => None,
+        }
+    }
+
+    fn answer(&mut self, request: &Request, translation: &str) {
+        self.session
+            .translated(request.id, Ok(translation.into()), &mut self.out);
+    }
+
+    /// Each `cues` message as (from, to, translations).
+    fn translations(&mut self) -> Vec<(i64, i64, Vec<Option<String>>)> {
+        self.out
+            .drain(..)
+            .filter_map(|m| match m {
+                Outgoing::Cues { from, to, cues, .. } => {
+                    Some((from, to, cues.into_iter().map(|c| c.translation).collect()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Recognises everything added, leaving translation for later.
+    fn recognise(&mut self) {
+        let translate = std::mem::replace(&mut self.session.translate, false);
+        while self.start().is_some() {
+            self.finish();
+        }
+        self.session.translate = translate;
+        self.out.clear();
+    }
+}
+
+fn some(texts: &[&str]) -> Vec<Option<String>> {
+    texts.iter().map(|&t| Some(t.to_owned())).collect()
+}
+
+#[test]
+fn a_sentence_is_translated_once_and_split_over_its_cues() {
+    let mut rig = rig("en", |_| {
+        Some(vec![
+            (0, 1000, "One."),
+            (1000, 2000, "Two."),
+            (2000, 4000, "This is"),
+            (4000, 6000, "three."),
+        ])
+    });
+    rig.add(0, 8);
+    rig.start();
+    // The text goes out before any translation.
+    rig.finish();
+    assert_eq!(rig.translations(), [(0, 8000, vec![None; 4])]);
+
+    let first = rig.request().unwrap();
+    assert_eq!((first.text.as_str(), first.target), ("One.", "zh"));
+    assert!(first.background.is_empty() && first.previous.is_none());
+    assert!(rig.request().is_none(), "one at a time");
+    rig.answer(&first, "一。");
+    let second = rig.request().unwrap();
+    assert_eq!(second.background, ["One."]);
+    assert_eq!(second.previous.as_deref(), Some("一。"));
+    rig.answer(&second, "二。");
+    let third = rig.request().unwrap();
+    assert_eq!(third.text, "This is three.");
+    assert_eq!(third.background, ["One.", "Two."]);
+    rig.out.clear();
+    rig.answer(&third, "这是第一部分，这是三。");
+    // The same range again.
+    assert_eq!(
+        rig.translations(),
+        [(
+            0,
+            8000,
+            some(&["一。", "二。", "这是第一部分，", "这是三。"])
+        )]
+    );
+    assert!(rig.request().is_none());
+}
+
+#[test]
+fn translation_starts_at_the_playhead_and_skips_the_target_language() {
+    let mut rig = rig("en", |_| Some(vec![(0, 1000, "Here.")]));
+    rig.add(0, 8);
+    rig.add(100, 108);
+    rig.session.playback(0.0, 1.0, true);
+    rig.recognise();
+    rig.session.playback(100_000.0, 1.0, true);
+    let request = rig.request().unwrap();
+    rig.answer(&request, "这里。");
+    let (from, ..) = rig.translations().pop().unwrap();
+    assert_eq!(from, 100_000);
+
+    let mut same = self::rig("zh", |_| Some(vec![(0, 1000, "你好。")]));
+    same.add(0, 8);
+    same.start();
+    same.finish();
+    assert_eq!(same.translations(), [(0, 8000, vec![None])]);
+    assert!(same.request().is_none());
+}
+
+#[test]
+fn results_for_replaced_cues_an_old_target_or_an_old_session_are_dropped() {
+    let mut rig = rig("en", |_| Some(vec![(0, 1000, "One.")]));
+    rig.add(0, 8);
+    rig.recognise();
+    let replaced = rig.request().unwrap();
+    let line = Line {
+        start_ms: 0,
+        end_ms: 1000,
+        text: "Won.".into(),
+        translation: None,
+    };
+    rig.session.publish(0, 8000, vec![line], "en", &mut rig.out);
+    rig.out.clear();
+    rig.answer(&replaced, "一。");
+    assert!(rig.translations().is_empty());
+
+    let old_target = rig.request().unwrap();
+    assert_eq!(old_target.text, "Won.");
+    rig.session.set_translation("ja", true, &mut rig.out);
+    rig.answer(&old_target, "赢了。");
+    assert!(rig.translations().is_empty());
+
+    // A job this session never sent.
+    let pending = rig.request().unwrap();
+    rig.session
+        .translated(pending.id + 1000, Ok("x".into()), &mut rig.out);
+    assert!(rig.translations().is_empty());
+    rig.answer(&pending, "勝った。");
+    assert_eq!(rig.translations().len(), 1);
+}
+
+#[test]
+fn a_failed_sentence_stays_untranslated_and_a_dead_engine_is_reported_once() {
+    let mut rig = rig("en", |_| {
+        Some(vec![(0, 1000, "One."), (1000, 2000, "Two.")])
+    });
+    rig.add(0, 8);
+    rig.recognise();
+    let first = rig.request().unwrap();
+    rig.session
+        .translated(first.id, Err(Failure::Sentence), &mut rig.out);
+    let second = rig.request().unwrap();
+    assert_eq!(second.text, "Two.");
+    rig.out.clear();
+    rig.session
+        .translated(second.id, Err(Failure::Start), &mut rig.out);
+    assert!(matches!(
+        rig.out.as_slice(),
+        [Outgoing::Error {
+            code: "TRANSLATE_FAILED",
+            retryable: true,
+            ..
+        }]
+    ));
+    rig.session.set_translation("ja", true, &mut rig.out);
+    assert!(rig.request().is_none());
+}
+
+#[test]
+fn configure_changes_target_mode_source_and_model() {
+    let mut rig = rig("auto", |_| Some(vec![(0, 100, "こんにちは。")]));
+    rig.session.set_translation("zh", false, &mut rig.out);
+    rig.add(0, 120);
+    for _ in 0..2 {
+        rig.start();
+        rig.finish();
+    }
+    assert!(rig.request().is_none(), "mode original");
+    assert_eq!(rig.session.locked_language, Some("ja"));
+
+    rig.session.set_translation("zh", true, &mut rig.out);
+    let request = rig.request().unwrap();
+    rig.answer(&request, "你好。");
+    rig.out.clear();
+    // Stopping translation keeps what there is.
+    rig.session.set_translation("zh", false, &mut rig.out);
+    assert!(rig.out.is_empty() && rig.request().is_none());
+
+    // Another target: the old language is taken back, then redone.
+    rig.session.set_translation("en", true, &mut rig.out);
+    let cleared = rig.translations();
+    assert_eq!(cleared.len(), 1);
+    assert!(cleared[0].2.iter().all(Option::is_none));
+    assert_eq!(rig.request().unwrap().target, "en");
+
+    // A new source drops the lock and applies to the next chunk.
+    // The chunk already running keeps the old one.
+    rig.start();
+    rig.session.set_source("ko");
+    assert_eq!(rig.session.locked_language, None);
+    rig.finish();
+    assert_eq!(rig.session.locked_language, None);
+    rig.start();
+    rig.finish();
+    assert_eq!(rig.languages.lock().unwrap().last().unwrap(), "ko");
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let used = calls.clone();
+    rig.session.set_asr(
+        AsrChoice::CohereNano,
+        Arc::new(move |_, _, _| {
+            used.fetch_add(1, Ordering::Relaxed);
+            Ok(Vec::new())
+        }),
+    );
+    let before = rig.session.entries.len();
+    rig.start();
+    rig.finish();
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(rig.session.entries.len(), before, "old cues are kept");
+}
+
+#[test]
+fn behind_after_ten_seconds_without_the_next_three() {
+    let mut rig = rig("en", |_| Some(Vec::new()));
+    let tick = |rig: &mut Rig| {
+        rig.session.tick(&mut rig.out);
+        rig.session.behind
+    };
+    let ago = |rig: &mut Rig| {
+        rig.session.behind_since = rig.session.behind_since.map(|t| t - BEHIND_AFTER);
+    };
+    // Not while paused.
+    rig.session.playback(50_000.0, 1.0, true);
+    tick(&mut rig);
+    assert!(rig.session.behind_since.is_none());
+
+    rig.session.playback(50_000.0, 1.0, false);
+    assert!(!tick(&mut rig));
+    ago(&mut rig);
+    assert!(tick(&mut rig));
+
+    // A seek starts over.
+    rig.session.playback(200_000.0, 1.0, false);
+    assert!(!tick(&mut rig));
+    ago(&mut rig);
+    assert!(tick(&mut rig));
+
+    rig.session.ready.insert(199 * S, 220 * S);
+    assert!(!tick(&mut rig));
+    rig.session.status = None;
+    rig.out.clear();
+    rig.session.tick(&mut rig.out);
+    assert!(matches!(
+        rig.out.as_slice(),
+        [Outgoing::Status {
+            behind: false,
+            prepared_ms: Some(220_000),
+            language: Some("en"),
+            ..
+        }]
+    ));
 }

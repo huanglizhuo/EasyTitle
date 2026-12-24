@@ -3,6 +3,15 @@
   const encrypted = new WeakMap(); // video -> src that raised `encrypted`
   const refused = new WeakMap(); // video -> [src, problem]
   let run = null;
+  let style = EasySettings.valid();
+  const restyle = (stored) => {
+    style = EasySettings.valid(stored);
+    run?.overlay.restyle(style);
+  };
+  chrome.storage.local.get("settings").then((stored) => restyle(stored.settings));
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === "local" && changes.settings) restyle(changes.settings.newValue);
+  });
 
   const onEncrypted = (event) => {
     if (event.target instanceof HTMLMediaElement) encrypted.set(event.target, event.target.currentSrc);
@@ -95,7 +104,7 @@
     finish();
     const abort = new AbortController();
     const options = { signal: abort.signal };
-    run = { port, video, src, href: page(), abort, overlay: EasyOverlay(video), budget: 0, since: -Infinity };
+    run = { port, video, src, href: page(), abort, overlay: EasyOverlay(video, style), budget: 0, since: -Infinity };
     for (const type of ["play", "pause", "seeking", "seeked", "ratechange"]) video.addEventListener(type, playback, options);
     video.addEventListener("pause", check, options);
     video.addEventListener("emptied", () => leave({ type: "gone" }), options);
@@ -137,6 +146,7 @@
       if (message.type === "start") begin(port, video, src);
       else if (run?.port !== port) return;
       else if (message.type === "cues") run.overlay.update(message.from, message.to, message.cues);
+      else if (message.type === "display") run.overlay.plain(message.plain);
       else if (message.type === "replay") toHook({ cmd: "capture", url: run.src });
       else if (message.type === "end") finish();
     });

@@ -1,7 +1,8 @@
 //! Development driver: feeds a recorded page's appends to the real host.
 //!
 //!     cargo build -p web-host && cargo run -p web-host --example replay -- \
-//!         <dir> [--speed N] [--seek AT:TO] [--source CODE] [--srt F] [--wav F]
+//!         <dir> [--speed N] [--seek AT:TO] [--source CODE] [--target CODE]
+//!         [--mode bilingual|translation|original] [--asr 2b|nano] [--srt F] [--wav F]
 //!
 //! `<dir>` holds appends-index.json and appends.bin. `--seek` moves the
 //! playhead to TO seconds, AT seconds after the session starts. `--wav` writes
@@ -216,12 +217,23 @@ fn main() {
     host.send(json!({
         "type": "start", "session": "replay",
         "source": option("--source").unwrap_or_else(|| "auto".into()),
+        "target": option("--target").unwrap_or_else(|| "zh".into()),
+        "mode": option("--mode").unwrap_or_else(|| "bilingual".into()),
+        "asr": option("--asr").unwrap_or_else(|| "2b".into()),
     }));
+    let translating = option("--mode").is_none_or(|m| m != "original");
     let mut sender = wire::Sender::new("replay");
 
     let first_arrival = appends.first().map_or(0.0, |a| a.at_ms);
     let mut sent: Vec<(Instant, f64)> = Vec::new();
-    let mut cues: Vec<(i64, i64, String)> = Vec::new();
+    // start, end, text, translation
+    let mut cues: Vec<(i64, i64, String, Option<String>)> = Vec::new();
+    // When each text first arrived, to time its translation.
+    let mut seen: Vec<(i64, String, Instant)> = Vec::new();
+    let mut first_translation = None;
+    let mut translation_latencies: Vec<f64> = Vec::new();
+    // Translation after its own original.
+    let mut translation_delays: Vec<f64> = Vec::new();
     let mut latencies: Vec<f64> = Vec::new();
     // Cues that arrived after the playhead had passed their start.
     let mut late = Vec::new();
@@ -263,30 +275,54 @@ fn main() {
                         reply["to"].as_i64().unwrap(),
                     );
                     println!("[{since:7.2}s] cues for {from}..{to}");
+                    let old: Vec<_> = cues
+                        .iter()
+                        .filter(|c| c.0 >= from && c.0 < to)
+                        .cloned()
+                        .collect();
                     cues.retain(|c| c.0 < from || c.0 >= to);
                     for cue in reply["cues"].as_array().unwrap() {
                         let start = cue["startMs"].as_i64().unwrap();
                         let end = cue["endMs"].as_i64().unwrap();
                         let text = cue["text"].as_str().unwrap().to_owned();
+                        let translation = cue["translation"].as_str().map(str::to_owned);
                         let arrived = sent.iter().find(|s| s.1 >= end as f64 - 200.0);
                         let latency = arrived
                             .or(sent.last())
                             .map_or(0.0, |s| when.duration_since(s.0).as_secs_f64());
-                        println!(
-                            "    {} --> {}  (+{latency:.1}s) {text}",
-                            srt_time(start),
-                            srt_time(end)
-                        );
-                        let playhead = origin.1
-                            + when.saturating_duration_since(origin.0).as_secs_f64()
-                                * 1000.0
-                                * speed;
-                        if (start as f64) < playhead {
-                            late.push(((playhead - start as f64) / 100.0).round() / 10.0);
+                        let known = seen.iter().find(|s| s.0 == start && s.1 == text);
+                        if known.is_none() {
+                            println!(
+                                "    {} --> {}  (+{latency:.1}s) {text}",
+                                srt_time(start),
+                                srt_time(end)
+                            );
+                            let playhead = origin.1
+                                + when.saturating_duration_since(origin.0).as_secs_f64()
+                                    * 1000.0
+                                    * speed;
+                            if (start as f64) < playhead {
+                                late.push(((playhead - start as f64) / 100.0).round() / 10.0);
+                            }
+                            first_cue.get_or_insert(since);
+                            latencies.push(latency);
+                            seen.push((start, text.clone(), when));
                         }
-                        first_cue.get_or_insert(since);
-                        latencies.push(latency);
-                        cues.push((start, end, text));
+                        let translated = old.iter().any(|c| c.0 == start && c.3.is_some());
+                        if let Some(translation) = &translation
+                            && !translated
+                        {
+                            let original = seen.iter().find(|s| s.0 == start && s.1 == text);
+                            let delay = original.map_or(0.0, |s| (when - s.2).as_secs_f64());
+                            println!(
+                                "    {}  (+{latency:.1}s, {delay:.1}s after text) => {translation}",
+                                srt_time(start)
+                            );
+                            first_translation.get_or_insert(since);
+                            translation_latencies.push(latency);
+                            translation_delays.push(delay);
+                        }
+                        cues.push((start, end, text, translation));
                     }
                     last_change = Instant::now();
                 }
@@ -302,7 +338,13 @@ fn main() {
                 break;
             }
         }
-        let quiet = last_change.elapsed() >= Duration::from_secs(6);
+        // The first translation waits for the engine to load.
+        let wait = if translating && cues.iter().any(|c| c.3.is_none()) {
+            30
+        } else {
+            6
+        };
+        let quiet = last_change.elapsed() >= Duration::from_secs(wait);
         if sent.len() == appends.len() && phase == "idle" && quiet {
             break;
         }
@@ -315,7 +357,6 @@ fn main() {
     assert!(host.finish(), "host did not exit cleanly");
 
     cues.sort_by_key(|c| c.0);
-    latencies.sort_by(f64::total_cmp);
     println!("decoded audio: {:.1} s", audio_ms / 1000.0);
     println!("processed (ms): {processed}");
     let mut at = 0;
@@ -331,13 +372,32 @@ fn main() {
         gaps.push((at, audio_ms as i64));
     }
     println!("unprocessed gaps (ms): {gaps:?}");
-    if let Some(first) = first_cue {
-        let pick = |q: f64| latencies[((latencies.len() - 1) as f64 * q) as usize];
-        println!(
-            "first cue after {first:.1} s; arrival-to-cue latency median {:.1} s, p90 {:.1} s, max {:.1} s; {} cues",
+    let summary = |mut list: Vec<f64>| {
+        list.sort_by(f64::total_cmp);
+        let pick = |q: f64| {
+            let i = (list.len().saturating_sub(1) as f64 * q) as usize;
+            list.get(i).copied().unwrap_or(f64::NAN)
+        };
+        format!(
+            "median {:.1} s, p90 {:.1} s, max {:.1} s",
             pick(0.5),
             pick(0.9),
-            pick(1.0),
+            pick(1.0)
+        )
+    };
+    if let Some(first) = first_cue {
+        println!(
+            "first cue after {first:.1} s; arrival-to-cue latency {}; {} cues",
+            summary(latencies),
+            cues.len()
+        );
+    }
+    if let Some(first) = first_translation {
+        println!(
+            "first translation after {first:.1} s; arrival-to-translation latency {}; after its text {}; {} of {} cues translated",
+            summary(translation_latencies),
+            summary(translation_delays),
+            cues.iter().filter(|c| c.3.is_some()).count(),
             cues.len()
         );
     }
@@ -346,9 +406,12 @@ fn main() {
         let srt: String = cues
             .iter()
             .enumerate()
-            .map(|(i, (start, end, text))| {
+            .map(|(i, (start, end, text, translation))| {
+                let second = translation
+                    .as_ref()
+                    .map_or(String::new(), |t| format!("{t}\n"));
                 format!(
-                    "{}\n{} --> {}\n{text}\n\n",
+                    "{}\n{} --> {}\n{text}\n{second}\n",
                     i + 1,
                     srt_time(*start),
                     srt_time(*end)

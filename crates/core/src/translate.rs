@@ -82,6 +82,47 @@ fn build_prompt(text: &str, lang: &str) -> String {
     )
 }
 
+/// Hy-MT3 official "background information" template for one sentence.
+fn context_prompt(text: &str, background: &[&str], lang: &str) -> String {
+    format!(
+        "[Background Information]\n{}\n\nPlease translate the following text into {lang}, \
+         taking the provided background information into consideration.\n\n[Source Text]\n{text}",
+        background.join("\n")
+    )
+}
+
+/// Whether a context translation shows the failure modes seen in phase 0: the
+/// background translated too, the previous line repeated, or a leaked label.
+fn needs_retry(output: &str, text: &str, previous: Option<&str>) -> bool {
+    let labelled = |s: &str| s.starts_with('[') || s.starts_with('【');
+    output.contains('\n')
+        || previous.is_some_and(|previous| output == previous.trim())
+        || (labelled(output) && !labelled(text.trim_start()))
+}
+
+/// Context prompt first; one single-sentence attempt if it fails or looks wrong.
+/// Without background there is only the single prompt, retried once on error.
+fn context_translate(
+    text: &str,
+    background: &[&str],
+    previous: Option<&str>,
+    lang: &str,
+    cancel: &AtomicBool,
+    mut request: impl FnMut(&str) -> Result<String>,
+) -> Result<String> {
+    let single = build_prompt(text, lang);
+    let first = if background.is_empty() {
+        request(&single)
+    } else {
+        request(&context_prompt(text, background, lang))
+    };
+    match first {
+        Ok(out) if background.is_empty() || !needs_retry(&out, text, previous) => Ok(out),
+        _ if cancel.load(Ordering::Relaxed) => bail!("任务已取消"),
+        _ => request(&single),
+    }
+}
+
 /// Strip a BOM and surrounding whitespace from model output. Internal line
 /// breaks are kept: subtitle cues can be multi-line.
 fn clean(s: &str) -> String {
@@ -258,6 +299,18 @@ impl TranslatorSession {
         cancel: &AtomicBool,
         report: &Report<'_>,
     ) -> Result<Self> {
+        Self::start_observed(model, slots, cancel, report, &|_| {})
+    }
+
+    /// `start`, telling `on_spawn` the server's PID before the model loads, for
+    /// callers that clean up after a crash.
+    pub fn start_observed(
+        model: &Path,
+        slots: usize,
+        cancel: &AtomicBool,
+        report: &Report<'_>,
+        on_spawn: &dyn Fn(u32),
+    ) -> Result<Self> {
         if !model.is_file() {
             bail!("翻译模型文件不存在：{}", model.display());
         }
@@ -265,6 +318,7 @@ impl TranslatorSession {
         report("正在启动本地翻译模型…", 0.0);
         let port = free_port()?;
         let mut guard = spawn_server(model, port, slots)?;
+        on_spawn(guard.child().id());
         wait_ready(&mut guard, port, model, cancel)?;
         Ok(Self {
             model: model.to_path_buf(),
@@ -297,7 +351,41 @@ impl TranslatorSession {
             return Ok(());
         }
 
-        // Closing this session's child interrupts its in-flight loopback requests.
+        self.interruptible(cancel, || {
+            translate_cues(cues, lang, self.port, self.slots, cancel, report)
+        })
+    }
+
+    /// Translates ONE sentence, using up to a few preceding source sentences as
+    /// `background`; `previous` is the last translation, to catch repeats.
+    /// Retries once itself. As with `translate`, cancelling kills the server.
+    pub fn translate_with_context(
+        &self,
+        text: &str,
+        background: &[&str],
+        previous: Option<&str>,
+        target: &str,
+        cancel: &AtomicBool,
+    ) -> Result<String> {
+        let Some(lang) = lang_name(target) else {
+            bail!("不支持的目标语言：{target}");
+        };
+        if cancel.load(Ordering::Relaxed) {
+            bail!("任务已取消");
+        }
+        if text.trim().is_empty() {
+            return Ok(text.to_string());
+        }
+        let http = agent(COMPLETION_TIMEOUT);
+        self.interruptible(cancel, || {
+            context_translate(text, background, previous, lang, cancel, |prompt| {
+                complete(&http, self.port, prompt)
+            })
+        })
+    }
+
+    /// Closing this session's child interrupts its in-flight loopback requests.
+    fn interruptible<T>(&self, cancel: &AtomicBool, work: impl FnOnce() -> T) -> T {
         thread::scope(|scope| {
             let (done, stopped) = mpsc::channel::<()>();
             scope.spawn(move || {
@@ -310,7 +398,7 @@ impl TranslatorSession {
                     }
                 }
             });
-            let result = translate_cues(cues, lang, self.port, self.slots, cancel, report);
+            let result = work();
             drop(done);
             result
         })
@@ -741,5 +829,89 @@ mod tests {
         assert!(session.is_alive());
         session.guard.kill_and_reap();
         assert!(!session.is_alive());
+    }
+
+    #[test]
+    fn context_prompt_matches_template() {
+        assert_eq!(
+            context_prompt("C", &["A", "B"], "Simplified Chinese"),
+            "[Background Information]\nA\nB\n\nPlease translate the following text into \
+             Simplified Chinese, taking the provided background information into \
+             consideration.\n\n[Source Text]\nC"
+        );
+    }
+
+    #[test]
+    fn retry_decision() {
+        assert!(!needs_retry("好", "ok", None));
+        assert!(!needs_retry("好", "ok", Some("不好")));
+        assert!(!needs_retry("[音乐]", "[Music]", None));
+        assert!(needs_retry("上文\n好", "ok", None));
+        assert!(needs_retry("好", "ok", Some("好")));
+        assert!(needs_retry("[Source Text] 好", "ok", None));
+        assert!(needs_retry("【说话人】好", "ok", None));
+    }
+
+    #[test]
+    fn context_falls_back_to_single_prompt_once() {
+        let run = |background: &[&str], replies: &[Option<&str>]| {
+            let mut prompts = Vec::new();
+            let result = context_translate(
+                "C",
+                background,
+                Some("旧"),
+                "English",
+                &AtomicBool::new(false),
+                |prompt| {
+                    prompts.push(prompt.to_string());
+                    match replies[prompts.len() - 1] {
+                        Some(reply) => Ok(reply.to_string()),
+                        None => bail!("boom"),
+                    }
+                },
+            );
+            (result.ok(), prompts)
+        };
+        let single = build_prompt("C", "English");
+
+        let (out, prompts) = run(&["A"], &[Some("新")]);
+        assert_eq!((out.as_deref(), prompts.len()), (Some("新"), 1));
+        for bad in [Some("旧"), Some("a\nb"), None] {
+            let (out, prompts) = run(&["A"], &[bad, Some("新")]);
+            assert_eq!(out.as_deref(), Some("新"));
+            assert_eq!(prompts[1], single);
+        }
+        assert_eq!(run(&["A"], &[None, None]).0, None);
+        // 无背景：只用单句提示；仅出错时重试。
+        let (out, prompts) = run(&[], &[Some("旧")]);
+        assert_eq!(
+            (out.as_deref(), prompts),
+            (Some("旧"), vec![single.clone()])
+        );
+        let (_, prompts) = run(&[], &[None, Some("新")]);
+        assert_eq!(prompts, vec![single.clone(), single]);
+    }
+
+    #[test]
+    fn ensure_session_reuses_only_matching_live_server() {
+        let child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let mut session = Some(TranslatorSession {
+            model: PathBuf::from("/models/mt.gguf"),
+            port: 12345,
+            slots: 4,
+            guard: ServerGuard {
+                child: Mutex::new(child),
+            },
+        });
+        let cancel = AtomicBool::new(false);
+        let report = |_: &str, _: f32| {};
+        let reused =
+            crate::ensure_session(&mut session, Path::new("/models/mt.gguf"), &cancel, &report)
+                .unwrap();
+        assert_eq!(reused.port, 12345);
+        // 换模型时旧会话先被丢弃，即使新模型启动失败。
+        let missing = Path::new("/nonexistent/other.gguf");
+        assert!(crate::ensure_session(&mut session, missing, &cancel, &report).is_err());
+        assert!(session.is_none());
     }
 }

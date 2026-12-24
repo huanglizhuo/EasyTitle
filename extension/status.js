@@ -48,7 +48,7 @@ export function view(status) {
     case "connected":
       return {
         title: "已连接",
-        hint: `EasyTitle ${status.hostVersion ?? ""} 已就绪。声音和字幕只在本机处理。`,
+        hint: `EasyTitle ${status.hostVersion ?? ""} 已就绪。`,
       };
     case "missing": {
       const [title, hint] = MISSING[status.reason];
@@ -84,17 +84,18 @@ export function view(status) {
 const SUBTITLES = {
   searching: "正在查找视频…",
   novideo: "请先播放视频",
-  reload: "刷新页面后可生成字幕（该页面在安装扩展前已打开，或浏览器不允许扩展访问）",
-  waiting: "正在等待声音…",
-  listening: "正在识别…",
-  idle: "字幕已准备好",
+  reload: "刷新页面后可提前生成字幕",
+  waiting: "播放器缓冲 · 正在等待声音…",
+  listening: "播放器缓冲 · 正在识别…",
+  idle: "播放器缓冲 · 正在识别…",
   drm: "该视频受版权保护，无法生成字幕",
   unsupported: "当前视频暂不支持生成字幕",
-  model: "需要下载模型：请打开 EasyTitle 准备模型，再开启字幕",
+  model: "需要下载模型",
   engine: "字幕已中断，请重新开启",
   host: "字幕已中断，请重新开启",
   moved: "已在另一个标签页开启字幕",
 };
+const ACTIONS = { novideo: "重新检测", reload: "刷新", drm: "知道了" };
 
 const clock = (ms) => `${String(Math.floor(ms / 60000)).padStart(2, "0")}:${String(Math.floor(ms / 1000) % 60).padStart(2, "0")}`;
 
@@ -102,7 +103,58 @@ export function subtitleView({ active, notes } = {}, tabId) {
   const on = active?.tabId === tabId;
   const phase = on ? active.phase : notes?.[tabId];
   let text = SUBTITLES[phase] ?? "";
-  const end = on && active.processed?.at(-1)?.[1];
-  if (end && (phase === "listening" || phase === "idle")) text += ` · 已准备到 ${clock(end)}`;
-  return { on, button: on ? "关闭字幕" : "开启字幕", text };
+  if (on && (phase === "listening" || phase === "idle") && Number.isFinite(active.preparedMs)) {
+    text = `播放器缓冲 · 已准备到 ${clock(active.preparedMs)}`;
+  }
+  return {
+    on,
+    button: on ? "关闭字幕" : "开启字幕",
+    text,
+    action: on ? (ACTIONS[phase] ?? "") : "",
+    behind: on && Boolean(active.behind),
+    warning: on && active.noTranslate ? "翻译无法启动，只显示原文" : "",
+  };
+}
+
+const gb = (bytes) => `${(bytes / 1e9).toFixed(2)} GB`;
+
+// Whether a `models` reply answers for this choice: it lists exactly what asr + mode need.
+export function modelsFor(models, { asr, mode }) {
+  const ids = models?.items?.map((item) => item.id) ?? [];
+  return ids.includes(asr) && ids.includes("mt") === (mode !== "original");
+}
+
+function failure({ code, needBytes, freeBytes }) {
+  if (code === "OFFLINE") return "无法连接网络，请检查网络后重试。";
+  if (code === "DISK_FULL") {
+    const short = Number.isFinite(needBytes - freeBytes)
+      ? `还缺 ${gb(Math.max(0, needBytes - freeBytes))}（需要 ${gb(needBytes)}，可用 ${gb(freeBytes)}）。`
+      : "";
+    return `磁盘空间不足。${short}请腾出空间后重试。`;
+  }
+  if (code === "CANCELLED") return "下载已取消。";
+  if (code === "CHECKSUM") return "下载的文件校验未通过，请重新下载。";
+  return "下载失败，请稍后重试。";
+}
+
+// The model box of the popup, or null when there is nothing to ask of the user.
+export function modelView(models, settings) {
+  if (!models?.items || models.state === "ready") return null;
+  // A running download is shown whatever is selected now, so it can be watched and cancelled.
+  if (models.state !== "downloading" && !modelsFor(models, settings)) return null;
+  const items = models.items.map((i) => `${i.name} · ${gb(i.bytes)}${i.ready ? " · 已下载" : ""}`);
+  const need = models.items.reduce((sum, i) => sum + (i.ready ? 0 : i.bytes), 0);
+  if (models.state === "downloading") {
+    const done = models.doneBytes ?? 0;
+    const total = models.totalBytes || need;
+    return { title: "正在下载模型", items, done, total, text: `${gb(done)} / ${gb(total)}`, button: "取消", action: "cancel" };
+  }
+  const failed = models.state === "failed";
+  return {
+    title: `需要下载模型（${gb(need)}）`,
+    items,
+    text: failed ? failure(models) : "",
+    button: failed ? "重新下载" : "下载",
+    action: "download",
+  };
 }

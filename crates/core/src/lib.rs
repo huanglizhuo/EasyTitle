@@ -80,9 +80,9 @@ pub type Report<'a> = dyn Fn(&str, f32) + Sync + 'a; // Chinese stage text, prog
 
 mod models;
 pub use models::{
-    DEFAULT_ASR_BYTES, DEFAULT_MT_BYTES, DefaultModelState, complete_onboarding,
-    default_models_state, ensure_default_models, ensure_models, model_cache_dir,
-    should_show_onboarding,
+    AsrChoice, DEFAULT_ASR_BYTES, DEFAULT_MT_BYTES, DefaultModelState, ModelError, cached_asr,
+    cached_mt, complete_onboarding, default_models_state, ensure_asr, ensure_default_models,
+    ensure_models, ensure_mt, model_cache_dir, should_show_onboarding,
 };
 
 pub fn run(job: &Job, cancel: &AtomicBool, report: &Report<'_>) -> Result<PathBuf> {
@@ -120,25 +120,12 @@ pub fn run_with_session(
         report("跳过翻译", 0.9);
     } else {
         let mt_model = mt_model.as_deref().context("翻译模型不可用")?;
-        let reusable = session
-            .as_mut()
-            .is_some_and(|current| current.matches_model(mt_model) && current.is_alive());
-        if !reusable {
-            *session = None;
-            *session = Some(translate::TranslatorSession::start(
-                mt_model,
-                translate::configured_mt_slots(),
-                cancel,
-                &|t, p| report(t, lerp(0.65, 0.9, p)),
-            )?);
-        }
-        let result =
-            session
-                .as_ref()
-                .unwrap()
-                .translate(&mut cues, &job.target, cancel, &|t, p| {
-                    report(t, lerp(0.65, 0.9, p))
-                });
+        let current = ensure_session(session, mt_model, cancel, &|t, p| {
+            report(t, lerp(0.65, 0.9, p))
+        })?;
+        let result = current.translate(&mut cues, &job.target, cancel, &|t, p| {
+            report(t, lerp(0.65, 0.9, p))
+        });
         if result.is_err() && cancel.load(Ordering::Relaxed) {
             *session = None;
         }
@@ -147,6 +134,44 @@ pub fn run_with_session(
     }
     check_cancel(cancel)?;
     render_and_write(job, &cues, report)
+}
+
+/// Reuses `session` if it serves `model` and its server is alive, else replaces it
+/// (the old server is stopped before the new one starts).
+pub fn ensure_session<'a>(
+    session: &'a mut Option<translate::TranslatorSession>,
+    model: &Path,
+    cancel: &AtomicBool,
+    report: &Report<'_>,
+) -> Result<&'a translate::TranslatorSession> {
+    ensure_session_observed(session, model, cancel, report, &|_| {})
+}
+
+/// `ensure_session`, telling `on_spawn` the PID of a newly started server before
+/// its model loads.
+pub fn ensure_session_observed<'a>(
+    session: &'a mut Option<translate::TranslatorSession>,
+    model: &Path,
+    cancel: &AtomicBool,
+    report: &Report<'_>,
+    on_spawn: &dyn Fn(u32),
+) -> Result<&'a translate::TranslatorSession> {
+    let reusable = session
+        .as_mut()
+        .is_some_and(|current| current.matches_model(model) && current.is_alive());
+    if !reusable {
+        *session = None;
+    }
+    Ok(match session {
+        Some(current) => current,
+        None => session.insert(translate::TranslatorSession::start_observed(
+            model,
+            translate::configured_mt_slots(),
+            cancel,
+            report,
+            on_spawn,
+        )?),
+    })
 }
 
 pub fn prepare_job(job: &Job) -> Job {

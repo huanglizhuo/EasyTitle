@@ -1,6 +1,6 @@
-//! One subtitle session: streams in, one recognition at a time out
-//! (tech spec §6.2–6.4). Single-threaded; decoders and the recogniser report
-//! back through `Event`.
+//! One subtitle session: streams in, one recognition and one translation at a
+//! time out (tech spec §6.2–6.5). Single-threaded; decoders, the recogniser and
+//! the translator report back through `Event`.
 
 use std::{
     collections::BTreeMap,
@@ -15,13 +15,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tr_core::Cue;
+use tr_core::{AsrChoice, Cue};
 
 use crate::{
     Event,
-    audio::{Decoder, Output, PER_MS, Store},
+    audio::{Decoder, Output, PER_MS, Ranges, Store},
     chunk,
     protocol::{Line, Outgoing},
+    translate::{self, Failure, Request, Work},
 };
 
 pub type Recognize =
@@ -38,6 +39,16 @@ const STALE_NEAR: Duration = Duration::from_secs(3);
 const STALE: Duration = Duration::from_secs(10);
 /// A playback position this far from the expected one is a seek.
 const JUMP_MS: f64 = 3000.0;
+/// `behind`: this much ahead of the playhead not ready for this long.
+const AHEAD: i64 = 3 * SEC;
+const BEHIND_AFTER: Duration = Duration::from_secs(10);
+/// A sentence ends at a pause this long even without punctuation, ...
+const SENTENCE_GAP_MS: i64 = 2000;
+/// ... or when it is this long.
+const SENTENCE_CUES: usize = 8;
+const SENTENCE_CHARS: usize = 200;
+/// Older sentences say nothing about the current one.
+const BACKGROUND_MS: i64 = 30_000;
 
 static IDS: AtomicU64 = AtomicU64::new(1);
 
@@ -58,7 +69,32 @@ struct Running {
     samples: usize,
 }
 
+/// A published cue, as the extension holds it.
+struct Entry {
+    line: Line,
+    language: &'static str,
+    /// The translation of the whole sentence this cue is part of.
+    sentence: Option<String>,
+    failed: bool,
+}
+
+struct Translating {
+    id: u64,
+    /// Start and text of each cue: the result is for exactly these.
+    cues: Vec<(i64, String)>,
+    target: &'static str,
+}
+
+type StatusKey = (
+    &'static str,
+    Vec<(i64, i64)>,
+    Option<&'static str>,
+    bool,
+    Option<i64>,
+);
+
 struct Job {
+    source: &'static str,
     id: u64,
     start: i64,
     end: i64,
@@ -76,9 +112,33 @@ struct Playback {
     at: Instant,
 }
 
+pub struct Options {
+    pub id: String,
+    pub source: &'static str,
+    pub target: &'static str,
+    /// False in mode `original`.
+    pub translate: bool,
+    pub asr: AsrChoice,
+    pub duration_ms: Option<f64>,
+}
+
 pub struct Session {
     pub id: String,
-    source: String,
+    pub source: &'static str,
+    pub target: &'static str,
+    pub translate: bool,
+    pub asr: AsrChoice,
+    /// Sorted by start.
+    entries: Vec<Entry>,
+    /// Ranges sent as `cues`, without overlaps (ms).
+    published: Vec<(i64, i64)>,
+    /// Audio whose cues are on screen or that will never have any.
+    ready: Ranges,
+    translator: Sender<Work>,
+    translating: Option<Translating>,
+    translator_gone: bool,
+    behind: bool,
+    behind_since: Option<Instant>,
     /// Video length in samples.
     duration: Option<i64>,
     ffmpeg: PathBuf,
@@ -103,7 +163,7 @@ pub struct Session {
     last_audio: Instant,
     heard: bool,
     unsupported: bool,
-    status: Option<(&'static str, Vec<(i64, i64)>)>,
+    status: Option<StatusKey>,
     status_at: Instant,
     /// Set after an unrecoverable engine failure.
     pub failed: bool,
@@ -111,19 +171,29 @@ pub struct Session {
 
 impl Session {
     pub fn new(
-        id: String,
-        source: String,
-        duration_ms: Option<f64>,
+        options: Options,
         ffmpeg: PathBuf,
         data_dir: PathBuf,
         recognize: Recognize,
+        translator: Sender<Work>,
         events: Sender<Event>,
     ) -> io::Result<Self> {
         let now = Instant::now();
         Ok(Self {
-            id,
-            source,
-            duration: duration_ms.map(|ms| ms as i64 * PER_MS),
+            id: options.id,
+            source: options.source,
+            target: options.target,
+            translate: options.translate,
+            asr: options.asr,
+            entries: Vec::new(),
+            published: Vec::new(),
+            ready: Ranges::default(),
+            translator,
+            translating: None,
+            translator_gone: false,
+            behind: false,
+            behind_since: None,
+            duration: options.duration_ms.map(|ms| ms as i64 * PER_MS),
             ffmpeg,
             data_dir,
             recognize,
@@ -305,7 +375,10 @@ impl Session {
     }
 
     pub fn playback(&mut self, ms: f64, rate: f64, paused: bool) {
-        self.seeked |= (ms - self.playhead_ms()).abs() > JUMP_MS;
+        if (ms - self.playhead_ms()).abs() > JUMP_MS {
+            self.seeked = true;
+            (self.behind, self.behind_since) = (false, None);
+        }
         self.playback = Playback {
             ms,
             rate,
@@ -322,6 +395,8 @@ impl Session {
         if self.job.is_none() && !self.failed {
             self.schedule(out);
         }
+        self.translate_next();
+        self.check_behind();
         self.report(out);
     }
 
@@ -404,6 +479,7 @@ impl Session {
                 // Too short to hold a word.
                 self.store.remove(start, stop);
                 self.store.processed.insert(start, stop);
+                self.ready.insert(start, stop);
                 continue;
             }
             return Some((start, stop, held.is_some()));
@@ -429,20 +505,22 @@ impl Session {
             self.fail("cannot write temporary audio", out);
             return;
         }
-        let language = if self.source != "auto" {
-            self.source.clone()
+        let source = self.source;
+        let language = if source != "auto" {
+            source
         } else {
-            self.locked_language.unwrap_or("auto").to_owned()
+            self.locked_language.unwrap_or("auto")
         };
         let cancel = Arc::new(AtomicBool::new(false));
         let (recognize, events, stop) =
             (self.recognize.clone(), self.events.clone(), cancel.clone());
         let thread = thread::spawn(move || {
-            let result = recognize(&wav, &language, &stop);
+            let result = recognize(&wav, language, &stop);
             let _ = std::fs::remove_file(&wav);
             let _ = events.send(Event::Asr(id, result));
         });
         self.job = Some(Job {
+            source,
             id,
             start,
             end,
@@ -493,6 +571,7 @@ impl Session {
                 }
                 self.store.remove(job.start, job.end);
                 self.store.skipped.insert(job.start, job.end);
+                self.ready.insert(job.start, job.end);
                 self.failures += 1;
                 if self.failures >= 3 {
                     self.fail("recognition keeps failing", out);
@@ -518,7 +597,17 @@ impl Session {
     }
 
     fn finish(&mut self, job: &Job, mut cues: Vec<Cue>, out: &mut Vec<Outgoing>) {
-        self.lock_language(&cues);
+        // A job from before `configure` says nothing about the new source.
+        if job.source == self.source {
+            self.lock_language(&cues);
+        }
+        let language = match job.source {
+            "auto" => self
+                .locked_language
+                .filter(|_| self.source == "auto")
+                .unwrap_or_else(|| tr_core::detect_lang(&cues)),
+            source => source,
+        };
         let (start, end) = (job.start, job.end);
         let at = self.playhead();
         let more_expected = self.store.slice(start, end + SEC / 5).is_some()
@@ -577,22 +666,272 @@ impl Session {
                         start_ms: begin,
                         end_ms: stop.min(end / PER_MS).max(begin + 1),
                         text: cue.text,
+                        translation: None,
                     })
                 })
                 .collect();
-            out.push(Outgoing::Cues {
-                session: self.id.clone(),
-                from,
-                to,
-                cues: lines,
-            });
+            self.publish(from, to, lines, language, out);
         }
+        self.ready.insert(start, commit.max(publish));
         self.store.remove(start, commit);
         self.store.processed.insert(start, commit);
         match held {
             Some(held) => self.carry = Some((held, end - held)),
             None if self.carry.is_some_and(|c| c.0 == start) => self.carry = None,
             None => {}
+        }
+    }
+
+    pub fn set_asr(&mut self, asr: AsrChoice, recognize: Recognize) {
+        (self.asr, self.recognize) = (asr, recognize);
+    }
+
+    pub fn set_source(&mut self, source: &'static str) {
+        if source != self.source {
+            self.source = source;
+            self.locked_language = None;
+            self.last_language = "auto";
+        }
+    }
+
+    pub fn set_translation(
+        &mut self,
+        target: &'static str,
+        translate: bool,
+        out: &mut Vec<Outgoing>,
+    ) {
+        self.translate = translate;
+        if target == self.target {
+            return;
+        }
+        self.target = target;
+        let mut stale = Vec::new();
+        for entry in &mut self.entries {
+            if entry.line.translation.take().is_some() {
+                stale.push(entry.line.start_ms);
+            }
+            (entry.sentence, entry.failed) = (None, false);
+        }
+        // Takes the old language off the screen.
+        self.resend(&stale, out);
+    }
+
+    fn message(&self, from: i64, to: i64) -> Outgoing {
+        Outgoing::Cues {
+            session: self.id.clone(),
+            from,
+            to,
+            cues: self
+                .entries
+                .iter()
+                .filter(|e| (from..to).contains(&e.line.start_ms))
+                .map(|e| e.line.clone())
+                .collect(),
+        }
+    }
+
+    /// Sends again every published range that holds one of these cues.
+    fn resend(&self, starts: &[i64], out: &mut Vec<Outgoing>) {
+        for &(from, to) in &self.published {
+            if starts.iter().any(|s| (from..to).contains(s)) {
+                out.push(self.message(from, to));
+            }
+        }
+    }
+
+    fn publish(
+        &mut self,
+        from: i64,
+        to: i64,
+        lines: Vec<Line>,
+        language: &'static str,
+        out: &mut Vec<Outgoing>,
+    ) {
+        let range = |e: &Entry| (from..to).contains(&e.line.start_ms);
+        let first = self.entries.partition_point(|e| e.line.start_ms < from);
+        let count = self.entries[first..]
+            .iter()
+            .take_while(|e| range(e))
+            .count();
+        let old: Vec<Entry> = self.entries.drain(first..first + count).collect();
+        let new: Vec<Entry> = lines
+            .into_iter()
+            .map(|mut line| {
+                // Unchanged cues keep their translation, so it does not blink.
+                let same = old.iter().find(|o| {
+                    o.line.text == line.text && (o.line.start_ms - line.start_ms).abs() <= 200
+                });
+                line.translation = same.and_then(|o| o.line.translation.clone());
+                Entry {
+                    line,
+                    language,
+                    sentence: same.and_then(|o| o.sentence.clone()),
+                    failed: same.is_some_and(|o| o.failed),
+                }
+            })
+            .collect();
+        self.entries.splice(first..first, new);
+        self.published = self
+            .published
+            .iter()
+            .flat_map(|&(a, b)| [(a, b.min(from)), (a.max(to), b)])
+            .filter(|&(a, b)| a < b)
+            .chain([(from, to)])
+            .collect();
+        self.published.sort_unstable();
+        out.push(self.message(from, to));
+    }
+
+    /// Indexes of `entries`, one range per sentence.
+    fn sentences(&self) -> Vec<std::ops::Range<usize>> {
+        let mut all = Vec::new();
+        let (mut first, mut chars) = (0, 0);
+        for (i, entry) in self.entries.iter().enumerate() {
+            chars += entry.line.text.chars().count();
+            let ends = self.entries.get(i + 1).is_none_or(|next| {
+                chunk::ends_sentence(&entry.line.text)
+                    || next.line.start_ms - entry.line.end_ms > SENTENCE_GAP_MS
+                    || next.language != entry.language
+                    || i + 1 - first >= SENTENCE_CUES
+                    || chars >= SENTENCE_CHARS
+            });
+            if ends {
+                all.push(first..i + 1);
+                (first, chars) = (i + 1, 0);
+            }
+        }
+        all
+    }
+
+    /// One sentence at a time, so that the choice follows the playhead.
+    fn translate_next(&mut self) {
+        if !self.translate || self.translator_gone || self.translating.is_some() {
+            return;
+        }
+        let sentences = self.sentences();
+        let wanted = |s: &std::ops::Range<usize>| {
+            let entries = &self.entries[s.clone()];
+            entries[0].language != self.target
+                && entries
+                    .iter()
+                    .any(|e| e.line.translation.is_none() && !e.failed)
+        };
+        let at = self.playhead() / PER_MS;
+        let ahead = |s: &std::ops::Range<usize>| self.entries[s.end - 1].line.end_ms >= at;
+        let Some(index) = (0..sentences.len())
+            .find(|&i| ahead(&sentences[i]) && wanted(&sentences[i]))
+            .or_else(|| (0..sentences.len()).rfind(|&i| wanted(&sentences[i])))
+        else {
+            return;
+        };
+        let text_of = |s: &std::ops::Range<usize>| {
+            translate::join(self.entries[s.clone()].iter().map(|e| e.line.text.as_str()))
+        };
+        let start = self.entries[sentences[index].start].line.start_ms;
+        let before: Vec<_> = sentences[index.saturating_sub(2)..index]
+            .iter()
+            .filter(|s| start - self.entries[s.end - 1].line.end_ms <= BACKGROUND_MS)
+            .collect();
+        let cues = &self.entries[sentences[index].clone()];
+        let id = next_id();
+        let request = Request {
+            id,
+            text: text_of(&sentences[index]),
+            previous: before
+                .last()
+                .and_then(|s| self.entries[s.start].sentence.clone()),
+            background: before.iter().map(|s| text_of(s)).collect(),
+            target: self.target,
+        };
+        self.translating = Some(Translating {
+            id,
+            cues: cues
+                .iter()
+                .map(|e| (e.line.start_ms, e.line.text.clone()))
+                .collect(),
+            target: self.target,
+        });
+        let _ = self.translator.send(Work::Translate(request));
+    }
+
+    pub fn translated(
+        &mut self,
+        id: u64,
+        result: Result<String, Failure>,
+        out: &mut Vec<Outgoing>,
+    ) {
+        let Some(job) = self.translating.take_if(|t| t.id == id) else {
+            return;
+        };
+        if result == Err(Failure::Start) {
+            self.translator_gone = true;
+            out.push(Outgoing::Error {
+                code: "TRANSLATE_FAILED",
+                session: Some(self.id.clone()),
+                retryable: true,
+                detail: "cannot start the translator",
+                protocol: None,
+                host_version: None,
+            });
+            return;
+        }
+        // Another target, or cues that have been replaced since: drop it.
+        let found: Option<Vec<usize>> = job
+            .cues
+            .iter()
+            .map(|(start, text)| {
+                self.entries
+                    .iter()
+                    .position(|e| e.line.start_ms == *start && e.line.text == *text)
+            })
+            .collect();
+        let Some(found) = found.filter(|_| job.target == self.target && self.translate) else {
+            return;
+        };
+        match result {
+            Ok(translation) => {
+                let durations: Vec<i64> = found
+                    .iter()
+                    .map(|&i| self.entries[i].line.end_ms - self.entries[i].line.start_ms)
+                    .collect();
+                let parts = translate::split(&translation, &durations);
+                for (&i, part) in found.iter().zip(parts) {
+                    self.entries[i].line.translation = Some(part);
+                    self.entries[i].sentence = Some(translation.clone());
+                }
+                let starts: Vec<i64> = job.cues.iter().map(|c| c.0).collect();
+                self.resend(&starts, out);
+            }
+            Err(_) => {
+                for i in found {
+                    self.entries[i].failed = true;
+                }
+            }
+        }
+    }
+
+    /// The ready range holding the playhead.
+    fn ready_at(&self, at: i64) -> Option<(i64, i64)> {
+        // Audio rarely starts at exactly 0.
+        self.ready
+            .0
+            .iter()
+            .copied()
+            .find(|r| r.0 <= at + SEC / 5 && at < r.1)
+    }
+
+    fn check_behind(&mut self) {
+        let at = self.playhead();
+        let mut until = at + AHEAD;
+        if let Some(duration) = self.duration {
+            until = until.min(duration - SEC / 2);
+        }
+        if until <= at || self.ready_at(at).is_some_and(|r| r.1 >= until) {
+            (self.behind, self.behind_since) = (false, None);
+        } else if self.playback.paused {
+            self.behind_since = None;
+        } else if self.behind_since.get_or_insert_with(Instant::now).elapsed() >= BEHIND_AFTER {
+            self.behind = true;
         }
     }
 
@@ -611,18 +950,25 @@ impl Session {
             .iter()
             .map(|&(a, b)| (a / PER_MS, b / PER_MS))
             .collect();
-        let changed = self
-            .status
-            .as_ref()
-            .is_none_or(|(p, r)| *p != phase || *r != processed);
-        if changed && (self.status.is_none() || self.status_at.elapsed() >= Duration::from_secs(1))
+        let language = match self.source {
+            "auto" => self.locked_language,
+            source => Some(source),
+        };
+        let prepared = self.ready_at(self.playhead()).map(|r| r.1 / PER_MS);
+        let key = (phase, processed, language, self.behind, prepared);
+        if self.status.as_ref() != Some(&key)
+            && (self.status.is_none() || self.status_at.elapsed() >= Duration::from_secs(1))
         {
-            self.status = Some((phase, processed.clone()));
+            self.status = Some(key.clone());
             self.status_at = Instant::now();
+            let (phase, processed, language, behind, prepared_ms) = key;
             out.push(Outgoing::Status {
                 session: self.id.clone(),
                 phase,
                 processed,
+                language,
+                behind,
+                prepared_ms,
             });
         }
     }

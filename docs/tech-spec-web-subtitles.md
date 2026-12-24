@@ -94,7 +94,7 @@ EasyTitle.app/Contents/MacOS/easytitle-host
 - 扩展在用户点「开启字幕」或打开面板时调用 `connectNative`。连接存在期间，service worker 不会因空闲被关闭。
 - 没有会话 5 分钟后，host 自行退出，`llama-server` 一并退出。
 - stdin 读到 EOF 时，host 立即取消任务、终止并回收全部子进程。
-- host 被强制结束时，`llama-server` 可能残留。host 在 `data_dir()/web-host.pid` 记录子进程 PID 与可执行文件路径，下次启动时核对路径一致后清理。
+- host 被强制结束时，`llama-server` 可能残留。host 在 `llama-server` 启动时（加载模型之前）就把 PID 与可执行文件路径写入 `data_dir()/web-host.pid`，下次启动时核对路径一致后清理。
 
 ### 3.3 目录
 
@@ -244,14 +244,14 @@ host 名为 `com.easytitle.host`。App 在用户点「启用」时写入 manifes
 | `type` | 字段 | 说明 |
 |---|---|---|
 | `hello` | `protocol`, `extVersion` | 第一条消息 |
-| `models` | `action`: `status`/`download`/`cancel`，`asr`, `needMt` | 模型状态与下载 |
+| `models` | `action`: `status`/`download`/`cancel`，`asr`, `mode` | 模型状态与下载，不需要会话。`mode` 为 `original` 时不含翻译模型 |
 | `start` | `session`, `input`: `media`/`pcm`/`url`/`cues`，`source`, `target`, `mode`, `asr`: `2b`/`nano`，`durationMs?` | 开始会话，自动结束旧会话 |
 | `media` | `session`, `stream`, `seq`, `offsetMs`, `init`, `data` | MSE 数据 |
 | `pcm` | `session`, `seq`, `mediaMs`, `data` | 标签页声音 |
 | `url` | `session`, `url`, `referer` | 直链 |
 | `cues` | `session`, `lang`, `cues[]` | 平台字幕 |
 | `playback` | `session`, `mediaMs`, `rate`, `paused` | 播放状态 |
-| `configure` | `session`, 变更的语言、模式或模型 | 从下一段起生效 |
+| `configure` | `session`, 变更的 `asr`/`source`/`target`/`mode` | 识别模型与来源语言从下一段起生效；目标语言与模式保留已识别的文字，译文由近及远重做。所需模型缺失时整条不生效 |
 | `export` | `session`, `format`, `mode` | 导出 |
 | `stop` | `session` | 结束 |
 
@@ -260,8 +260,8 @@ host 名为 `com.easytitle.host`。App 在用户点「启用」时写入 manifes
 | `type` | 字段 | 说明 |
 |---|---|---|
 | `hello` | `protocol`, `hostVersion` | `protocol` 不同则要求更新 |
-| `models` | 每个模型的 `state`, `done`, `total` | 含下载进度 |
-| `status` | `session`, `phase`, `processed`: `[[from,to]…]`, `behind` | 状态变化时发送，至多每秒一次 |
+| `models` | `state`: `ready`/`missing`/`downloading`/`failed`，`items`: `[{id, name, bytes, ready}]`，`doneBytes?`, `totalBytes?`, `code?`, `needBytes?`, `freeBytes?` | 每个 `models` 请求的回复；下载中至多每秒两次。`items` 只列当前选择需要的模型 |
+| `status` | `session`, `phase`, `processed`: `[[from,to]…]`, `behind`, `language`, `preparedMs` | 状态变化时发送，至多每秒一次。`language` 为已锁定或指定的语言；`preparedMs` 为播放位置所在连续就绪范围的终点 |
 | `cues` | `session`, `from`, `to`, `cues[]` | **整体替换**该时间范围内的字幕 |
 | `resend` | `session`, `stream` | 要求从初始化段重发 |
 | `exported` | `session`, `part`, `last`, `text`, `processed`, `skipped` | 单条不超过 1MB |
@@ -271,7 +271,9 @@ host 名为 `com.easytitle.host`。App 在用户点「启用」时写入 manifes
 - 同一范围先发原文，译文完成后再次发送该范围。整体替换使重复或重试都安全。
 - 拖动进度条不作废结果，因为每条字幕都是绝对时间；只有切换视频才换 `session`。旧 `session` 的消息直接丢弃。
 
-错误码：`VERSION`、`BUSY`、`BAD_MESSAGE`、`MODEL_MISSING`、`MODEL_DOWNLOAD`、`DRM`、`UNSUPPORTED_MEDIA`、`URL_BLOCKED`、`DISK_FULL`、`ENGINE_FAILED`。
+错误码：`VERSION`、`BUSY`、`BAD_MESSAGE`、`MODEL_MISSING`、`DRM`、`UNSUPPORTED_MEDIA`、`URL_BLOCKED`、`ENGINE_FAILED`、`TRANSLATE_FAILED`（每个会话至多一次，原文字幕继续）。
+
+下载失败不走 `error`，由 `models` 的 `code` 表示：`OFFLINE`、`DISK_FULL`、`CANCELLED`、`CHECKSUM`、`DOWNLOAD_FAILED`。
 
 ---
 
@@ -321,7 +323,7 @@ ffmpeg -hide_banner -nostats -loglevel info -copyts
 - 识别并发固定为 1。每次选离播放位置最近、尚未处理的声音，先向后找，再补前面。
 - 拖动后，若正在识别的段落与新位置无关且新位置已有数据，取消当前任务。
 - 识别线程与翻译线程分开，识别不等待翻译。翻译也优先处理靠近播放位置的句子。
-- `behind` 判定：即将播放的 3 秒没有就绪，并持续 10 秒。
+- `behind` 判定：即将播放的 3 秒没有就绪，并持续 10 秒。只看原文，不看译文。
 - 某段引擎失败时重试一次，仍失败则跳过并记录为未处理范围，不中断会话。连续失败 3 段则结束会话。
 
 ### 6.4 语言
@@ -334,7 +336,7 @@ ffmpeg -hide_banner -nostats -loglevel info -copyts
 
 ### 6.5 翻译
 
-- 先把同一句的多条字幕合并，再翻译，然后按原字幕的时间分配译文。
+- 先把同一句的多条字幕合并，再翻译，然后按原字幕的时间分配译文。切分优先落在标点后，不切断词；中文、日文用系统的 `CFStringTokenizer` 分词。
 - 用 Hy-MT3 官方的「背景信息」提示格式带上前两句原文，只翻译当前句。阶段 0 的固定样本中它能消除歧义，且不增加耗时。
 - 译文含换行、与上一句译文相同或多出标签时，改用单句提示重译一次。
 - 单句失败时重试一次；仍失败则只显示原文。
@@ -371,7 +373,7 @@ host 在内存中保存当前会话的字幕，用现有 `subtitle::render` 生�
 | `models.rs` | 新增 `ASR_NANO_MODEL: ModelSpec`；新增 `pub enum AsrChoice { Cohere2B, CohereNano }`；新增 `ensure_asr(choice, …)`、`ensure_mt(…)` 与按选择查询状态的函数，内部复用 `ensure_one_cached` |
 | `recognize.rs` | 从 `recognize_prepared` 抽出 `recognize_wav(wav, model, lang, cancel, report)`。网页字幕直接调用它，不写 `data_dir()/cache` |
 | `translate.rs` | `TranslatorSession` 增加带上下文的翻译方法；原方法不变 |
-| `lib.rs` | 抽出会话复用判断（现 `run_with_session` 内），供两处共用；公开 `detect_lang` |
+| `lib.rs` | 抽出会话复用判断 `ensure_session`，供两处共用；`ensure_session_observed` 在进程启动时回报 PID；公开 `detect_lang` |
 | `subtitle.rs` | 只修复韩语词间空格丢失，本地文件字幕同样受益。首版不解析外部 VTT/SRT，平台字幕以结构化数据传入 |
 
 nano 模型：

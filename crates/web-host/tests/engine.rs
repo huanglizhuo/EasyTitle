@@ -206,7 +206,7 @@ fn cues_land_where_the_speech_is() {
         let mut sender = wire::Sender::new(name);
         let mut cues = Vec::new();
         host.send(json!({
-            "type": "start", "session": name, "source": "en",
+            "type": "start", "session": name, "source": "en", "mode": "original",
             "durationMs": OFFSET_MS + LENGTH as i64 * 1000,
         }));
         sender.append(&mut host, &init, OFFSET_MS as f64);
@@ -244,4 +244,70 @@ fn cues_land_where_the_speech_is() {
         }
     }
     assert!(host.finish(), "host did not exit cleanly");
+}
+
+#[test]
+fn one_llama_server_serves_every_session() {
+    let ffmpeg = tr_core::resolve_bin("ffmpeg");
+    if !ffmpeg.is_file()
+        || !tr_core::resolve_bin("crispasr").is_file()
+        || !tr_core::resolve_bin("llama-server").is_file()
+        || tr_core::cached_asr(tr_core::AsrChoice::Cohere2B).is_none()
+        || tr_core::cached_mt().is_none()
+        || !Path::new("/usr/bin/say").is_file()
+    {
+        eprintln!("SKIPPED: needs the engines, both models and `say`");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    speech(&ffmpeg, dir.path());
+    let data = tempfile::tempdir().unwrap();
+    let mut host = wire::Host::start(Path::new(env!("CARGO_BIN_EXE_easytitle-host")), data.path());
+    let webm: &[&str] = &["-c:a", "libopus", "-cluster_time_limit", "1000"];
+    let (init, fragments) = encode(&ffmpeg, dir.path(), "a.webm", webm);
+    let audio = [init, fragments.concat()].concat();
+    // The recorded engines, as (pid, path) lines.
+    let servers = || -> Vec<String> {
+        fs::read_to_string(data.path().join("web-host.pid"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.contains("llama-server"))
+            .map(str::to_owned)
+            .collect()
+    };
+
+    let mut seen = Vec::new();
+    for name in ["one", "two"] {
+        host.send(json!({"type": "start", "session": name, "source": "en", "target": "zh"}));
+        append(&mut host, &mut wire::Sender::new(name), &audio);
+        let deadline = Instant::now() + Duration::from_secs(90);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let (_, reply) = host.replies.recv_timeout(left).expect("no translation");
+            assert_ne!(reply["type"], "error", "{reply}");
+            let translated = reply["session"] == name
+                && reply["cues"]
+                    .as_array()
+                    .is_some_and(|c| c.iter().any(|c| c["translation"].is_string()));
+            if translated {
+                break;
+            }
+        }
+        let now = servers();
+        assert_eq!(now.len(), 1, "{now:?}");
+        seen.extend(now);
+    }
+    assert_eq!(seen[0], seen[1], "a second llama-server was started");
+    let pid = seen[0]
+        .split(|c: char| !c.is_ascii_digit())
+        .find(|p| !p.is_empty())
+        .unwrap()
+        .to_owned();
+    assert!(host.finish(), "host did not exit cleanly");
+    let alive = Command::new("/bin/kill")
+        .args(["-0", &pid])
+        .status()
+        .unwrap()
+        .success();
+    assert!(!alive, "llama-server {pid} outlived the host");
 }

@@ -1,20 +1,35 @@
-import { PROTOCOL, fromMessage, fromDisconnect } from "./status.js";
+import { PROTOCOL, fromMessage, fromDisconnect, modelsFor } from "./status.js";
 import { createSessions } from "./session.js";
+import "./settings.js";
 
 const HOST = "com.easytitle.host";
 const popups = new Set();
 let port = null;
 let status = { state: "connecting" };
 let ticking = 0;
+let models = null; // the host's last `models` message
+let settings = EasySettings.valid();
+const loaded = chrome.storage.local.get("settings").then((stored) => {
+  settings = EasySettings.valid(stored.settings);
+});
 
 function publish(next) {
   status = next;
-  for (const popup of popups) popup.postMessage({ ...status, subtitles: sessions.state() });
+  for (const popup of popups) popup.postMessage(snapshot());
+}
+
+const snapshot = () => ({ ...status, subtitles: sessions.state(), models });
+
+// `download` only ever comes from the popup button; `status` is free to ask at any time.
+function askModels(action = "status") {
+  if (status.state !== "connected") return;
+  port?.postMessage({ type: "models", action, asr: settings.asr, mode: settings.mode });
 }
 
 function drop() {
   port?.disconnect();
   port = null;
+  models = null;
   sessions.hostGone();
 }
 
@@ -24,6 +39,9 @@ const sessions = createSessions({
     if (!port && msg.type === "start") connect();
     port?.postMessage(msg);
   },
+  loaded,
+  settings: () => settings,
+  ready: (asr, mode) => models?.state === "ready" && modelsFor(models, { asr, mode }),
   async probe(tabId) {
     try {
       await chrome.tabs.sendMessage(tabId, { type: "probe" });
@@ -51,14 +69,23 @@ function connect() {
   port = native;
   native.onMessage.addListener((msg) => {
     if (native !== port) return;
+    if (msg.type === "models") {
+      models = msg;
+      sessions.sync();
+      publish(status);
+      return;
+    }
     publish(fromMessage(status, msg));
-    if (status.state === "busy" || status.state === "version") drop();
-    else sessions.fromHost(msg);
+    if (status.state === "busy" || status.state === "version") return drop();
+    sessions.fromHost(msg);
+    if (msg.type === "hello") loaded.then(() => askModels());
+    else if (msg.code === "MODEL_MISSING") askModels();
   });
   native.onDisconnect.addListener(() => {
     const error = chrome.runtime.lastError?.message;
     if (native !== port) return;
     port = null;
+    models = null;
     sessions.hostGone();
     publish(fromDisconnect(status, error));
   });
@@ -84,16 +111,29 @@ chrome.runtime.onConnect.addListener((client) => {
   client.onDisconnect.addListener(() => popups.delete(client));
   client.onMessage.addListener((msg) => {
     if (msg === "retry") connect();
-    if (!fromPopup(client.sender) || !Number.isInteger(msg?.tabId)) return;
+    if (!fromPopup(client.sender)) return;
+    if (msg?.type === "download" || msg?.type === "cancel") return askModels(msg.type);
+    if (!Number.isInteger(msg?.tabId)) return;
     if (msg.type === "enable") {
       if (!port) connect();
       sessions.enable(msg.tabId);
     } else if (msg.type === "disable") {
       sessions.disable(msg.tabId);
+    } else if (msg.type === "recheck") {
+      sessions.probe();
     }
   });
-  if (port) client.postMessage({ ...status, subtitles: sessions.state() });
-  else connect();
+  if (!port) return connect();
+  client.postMessage(snapshot());
+  loaded.then(() => askModels());
+});
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== "local" || !changes.settings) return;
+  const before = settings;
+  settings = EasySettings.valid(changes.settings.newValue);
+  if (before.asr !== settings.asr || before.mode !== settings.mode) askModels();
+  sessions.sync();
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => sessions.disable(tabId));

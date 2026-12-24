@@ -26,6 +26,21 @@ pub enum Incoming {
         session: String,
         source: String,
         duration_ms: Option<f64>,
+        asr: Option<String>,
+        target: Option<String>,
+        mode: Option<String>,
+    },
+    Configure {
+        session: String,
+        asr: Option<String>,
+        source: Option<String>,
+        target: Option<String>,
+        mode: Option<String>,
+    },
+    Models {
+        action: String,
+        asr: Option<String>,
+        mode: Option<String>,
     },
     Media {
         session: String,
@@ -46,12 +61,23 @@ pub enum Incoming {
     },
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Line {
     pub start_ms: i64,
     pub end_ms: i64,
     pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub translation: Option<String>,
+}
+
+/// One model the popup asks about.
+#[derive(Debug, Serialize)]
+pub struct Item {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub bytes: u64,
+    pub ready: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -69,6 +95,23 @@ pub enum Outgoing {
         session: String,
         phase: &'static str,
         processed: Vec<(i64, i64)>,
+        language: Option<&'static str>,
+        behind: bool,
+        prepared_ms: Option<i64>,
+    },
+    Models {
+        state: &'static str,
+        items: Vec<Item>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        done_bytes: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        total_bytes: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        code: Option<&'static str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        need_bytes: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        free_bytes: Option<u64>,
     },
     Cues {
         session: String,

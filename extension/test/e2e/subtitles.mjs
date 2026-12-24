@@ -5,7 +5,7 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import assert from "node:assert/strict";
-import { ROOT, ID, tmp, browsers, hostPids, sleep, until, alive, trackHosts, launch, cleanup } from "./helpers.mjs";
+import { ROOT, ID, tmp, browsers, hostPids, sleep, until, alive, trackHosts, launch, cleanup, attach, targets, findTarget } from "./helpers.mjs";
 
 const FFMPEG = path.join(ROOT, ".local/bin/ffmpeg");
 const filter = process.argv[3] ?? "";
@@ -191,38 +191,6 @@ function serve(request, response) {
 
 // ---------- browser ----------
 
-async function attach(browser, targetId) {
-  const { sessionId } = await browser.send("Target.attachToTarget", { targetId, flatten: true });
-  const contexts = [];
-  browser.listeners.add((msg) => {
-    if (msg.sessionId === sessionId && msg.method === "Runtime.executionContextCreated") contexts.push(msg.params.context);
-  });
-  await browser.send("Runtime.enable", {}, sessionId);
-  async function evaluate(expression, { isolated = false, gesture = false } = {}) {
-    const context = isolated ? contexts.findLast((c) => c.auxData?.type === "isolated" && c.origin.includes(ID)) : null;
-    if (isolated && !context) throw new Error("no content script context");
-    const { result, exceptionDetails } = await browser.send(
-      "Runtime.evaluate",
-      { expression, returnByValue: true, awaitPromise: true, userGesture: gesture, contextId: context?.id },
-      sessionId,
-    );
-    if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
-    return result.value;
-  }
-  return { sessionId, evaluate };
-}
-
-const targets = async (browser) => (await browser.send("Target.getTargets", { filter: [{}] })).targetInfos;
-
-async function findTarget(browser, type, match) {
-  let found;
-  await until(`${type} target`, async () => {
-    found = (await targets(browser)).find((t) => t.type === type && match(t.url));
-    return Boolean(found);
-  });
-  return found;
-}
-
 let ports;
 const url = (route, query) => `http://localhost:${ports[0]}/${route}?${new URLSearchParams(query)}`;
 
@@ -289,7 +257,12 @@ async function open(name, pageUrl, { frame = false, beforeExtension = false, hea
     await until(`${selector} fullscreen`, () => page.evaluate(`document.fullscreenElement === document.querySelector("${selector}")`));
   }
 
-  return { fullscreen, browser, targetId, page, toggle, says, popupText, isolated, overlay };
+  async function choose(field, value) {
+    await openPopup();
+    await popup.evaluate(`(() => { const e = document.querySelector('[name=${field}]'); e.value = '${value}'; e.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+  }
+
+  return { choose, fullscreen, browser, targetId, page, toggle, says, popupText, isolated, overlay };
 }
 
 // Records every change of the on-screen text together with the video time it happened at.
@@ -354,6 +327,46 @@ const nothingLeft = (tab) =>
 
 let truth;
 const cases = {
+  async "bilingual: translation arrives under an unmoved original; target and mode changes keep earlier cues"() {
+    const tab = await open("bilingual", url("page", { a: "first-a.mp4", v: "first-v.mp4" }));
+    await tab.toggle();
+    await ready(tab, 14);
+    await tab.page.evaluate(`${VIDEO_JS}.currentTime = 8.5`);
+    const now = () => tab.isolated("(({ text = '', translation = '' } = {}) => ({ text, translation }))(EasyContent.current()?.overlay)");
+    const wait = (what, test) => until(what, async () => { const o = await now(); return test(o) ? true : o; }, 90000);
+    await wait("chinese translation", (o) => /bicycles|traffic/i.test(o.text) && /[\u4e00-\u9fff]/.test(o.translation));
+    const first = await now();
+    console.log(`  zh: ${first.translation} / ${first.text}`);
+    // Every change of the two lines, with the original's box at that moment.
+    await tab.isolated(`(() => {
+      globalThis.run0 = EasyContent.current();
+      const span = chrome.dom.openOrClosedShadowRoot(document.querySelector('[popover]')).querySelector('.o');
+      globalThis.states = [];
+      let last = "";
+      setInterval(() => {
+        const { text, translation } = run0.overlay;
+        const state = JSON.stringify({ text, translation, box: span.getBoundingClientRect().toJSON() });
+        if (state !== last) states.push(JSON.parse(last = state));
+      }, 10);
+    })()`);
+    await tab.choose("target", "ja");
+    await wait("japanese translation", (o) => /[\u3040-\u30ff]/.test(o.translation));
+    const states = await tab.isolated("states");
+    const same = states.filter((s) => s.text === first.text);
+    assert.equal(same.length, states.length, "the original line never changed or vanished");
+    for (const state of same) assert.deepEqual(state.box, same[0].box, "original moved");
+    console.log(`  original box unchanged over ${same.length} states, untranslated seen: ${same.some((s) => !s.translation)}`);
+    await tab.choose("mode", "translation");
+    await wait("translation only", (o) => !o.text && o.translation);
+    await tab.choose("mode", "original");
+    await wait("original only", (o) => o.text === first.text && !o.translation);
+    await tab.choose("mode", "bilingual");
+    await tab.choose("target", "zh");
+    await wait("both again", (o) => o.text === first.text && /[\u4e00-\u9fff]/.test(o.translation));
+    assert.equal(await tab.isolated("EasyContent.current() === run0"), true, "same session");
+    await tab.toggle();
+  },
+
   async "rates 0.75 / 1.5 / 2, ten seeks, disable (MP4, separate buffers, lazy player)"() {
     const tab = await open("sync", url("page", { a: "first-a.mp4", v: "first-v.mp4", lazy: 1 }));
     await tab.toggle();
@@ -392,7 +405,7 @@ const cases = {
     const style = await tab.isolated(`(() => {
       const host = document.querySelector('[popover]');
       const root = chrome.dom.openOrClosedShadowRoot(host);
-      const span = root.querySelector('span');
+      const span = root.querySelector('.o');
       const box = span.getBoundingClientRect();
       const video = ${VIDEO_JS}.getBoundingClientRect();
       return { open: host.matches(':popover-open'), pointer: getComputedStyle(host).pointerEvents, color: getComputedStyle(span).color,
@@ -415,7 +428,9 @@ const cases = {
     const busy = engines(tab.browser);
     await tab.browser.send("Target.closeTarget", { targetId: tab.targetId });
     const from = Date.now();
-    await until("engine processes gone", async () => engines(tab.browser).length === 0 || engines(tab.browser), 10000);
+    // llama-server stays for the next session by design: until the host exits or 5 idle minutes.
+    const left = () => engines(tab.browser).filter((name) => name !== "llama-server");
+    await until("engine processes gone", async () => left().length === 0 || left(), 10000);
     console.log(`  ${busy.length} engine process(es) gone ${((Date.now() - from) / 1000).toFixed(1)} s after closing the tab`);
   },
 
@@ -424,7 +439,7 @@ const cases = {
     await tab.toggle();
     await ready(tab, 14);
     checkSync("csp + muxed", errors(await play(tab, 0, 10, 1), truth.first.truth), 2);
-    assert.equal(await tab.isolated("getComputedStyle(chrome.dom.openOrClosedShadowRoot(document.querySelector('[popover]')).querySelector('span')).color"), "rgb(255, 255, 255)", "styles apply under CSP");
+    assert.equal(await tab.isolated("getComputedStyle(chrome.dom.openOrClosedShadowRoot(document.querySelector('[popover]')).querySelector('.o')).color"), "rgb(255, 255, 255)", "styles apply under CSP");
     await tab.page.evaluate(`const v = document.createElement('video'); v.style.cssText = ''; v.width = 320; v.height = 180; document.body.prepend(v); load(v, ["second-muxed.mp4"]).then(() => v.play())`);
     await until("session follows the playing video", () => tab.isolated("EasyContent.current()?.video === document.querySelector('video')"), 20000);
     await until("cue of the second video", async () => ["mountains", "nurses", "oranges", "painters"].includes(word((await tab.overlay()).text)) || tab.overlay(), 40000);
@@ -439,7 +454,7 @@ const cases = {
     await until("cue", async () => (await tab.overlay()).text.includes("traffic light") || tab.overlay());
     const placed = () => tab.isolated(`(() => {
       const host = document.querySelector('[popover]');
-      const box = chrome.dom.openOrClosedShadowRoot(host).querySelector('span').getBoundingClientRect();
+      const box = chrome.dom.openOrClosedShadowRoot(host).querySelector('.o').getBoundingClientRect();
       const video = ${VIDEO_JS}.getBoundingClientRect();
       return { open: host.matches(':popover-open'), inside: box.width > 0 && box.top >= video.top && box.bottom <= video.bottom && box.left >= video.left && box.right <= video.right,
         videoWidth: video.width };
