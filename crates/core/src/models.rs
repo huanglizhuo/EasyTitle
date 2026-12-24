@@ -1,11 +1,13 @@
 //! 模型管理：默认模型的缓存复用、下载（macOS 系统自带 curl）、校验与原子落盘。
 //!
 //! [`ensure_models`] 保证任务所需的 ASR / MT 模型就绪：
-//! - 默认模型存放在 [`crate::data_dir`] 的 `models` 子目录；已存在且字节数与期望一致时
-//!   直接走缓存快速路径；
-//! - 缺失时通过 `/usr/bin/curl -fL --retry …` 下载到同目录临时文件（仅允许 HTTPS），
+//! - 新下载的默认模型直接写入 Hugging Face 官方缓存布局（`HF_HUB_CACHE` 或 `HF_HOME/hub` 或
+//!   `~/.cache/huggingface/hub` 下的 `blobs/`、`snapshots/`、`refs/`），与 `huggingface_hub` 等工具双向复用；
+//! - 查找缓存时同时检查旧版 `data_dir()/models` 目录与 HF 缓存中的其他 revision 快照或同 sha256 blob，
+//!   字节数与期望一致即视为命中；
+//! - 缺失时通过 `/usr/bin/curl -fL --retry …` 下载到目标 blobs 目录内临时文件（仅允许 HTTPS），
 //!   期间轮询临时文件大小汇报进度，收到取消信号立即杀死 curl；
-//! - 下载完成后先校验 sha256，再原子改名发布，避免半截文件被误用；
+//! - 下载完成后先校验大小与 sha256，再原子发布并建立快照软链接，避免半截文件被误用；
 //! - 用户自定义的本地模型只校验文件存在与 GGUF 魔数；
 //! - 输出模式为 [`Mode::Original`]、或源语言已明确且与目标语言相同时，跳过翻译模型；
 //! - 所有需要处理的模型共同瓜分 0..=1 的总进度。
@@ -39,20 +41,26 @@ const CONNECT_TIMEOUT: &str = "30";
 
 /// 一个默认模型的下载与校验信息。
 struct ModelSpec<'a> {
-    /// 保存在 models 目录下的文件名。
+    /// 仓库内文件名（即 HF 快照目录下的文件名）。
     file: &'a str,
+    /// Hugging Face 仓库 ID（`<org>/<repo>`）。
+    repo: &'a str,
+    /// 固定下载的 commit sha，对应 HF 快照目录名与 blob 目录布局。
+    revision: &'a str,
     /// 汇报进度时使用的中文名称。
     label: &'a str,
     /// 下载地址（仅允许 HTTPS）。
     url: &'a str,
     /// 期望字节数，用于缓存快速路径与下载校验。
     bytes: u64,
-    /// 期望 sha256（十六进制，大小写不敏感）。
+    /// 期望 sha256（十六进制，大小写不敏感；同时是 HF blobs 目录下的文件名）。
     sha256: &'a str,
 }
 
 const ASR_MODEL: ModelSpec<'static> = ModelSpec {
     file: "cohere-transcribe-2-q8_0.gguf",
+    repo: "cstr/cohere-transcribe-2.0-GGUF",
+    revision: "22225efed010d41d55c7b6e188111088fab07be4",
     label: "语音识别模型",
     url: "https://huggingface.co/cstr/cohere-transcribe-2.0-GGUF/resolve/22225efed010d41d55c7b6e188111088fab07be4/cohere-transcribe-2-q8_0.gguf",
     bytes: 2_313_732_064,
@@ -61,24 +69,149 @@ const ASR_MODEL: ModelSpec<'static> = ModelSpec {
 
 const MT_MODEL: ModelSpec<'static> = ModelSpec {
     file: "Hy-MT3-1.8B-Q8_0.gguf",
+    repo: "tencent/Hy-MT3-1.8B-GGUF",
+    revision: "02969629feae5b30a9c084179517a5de188f8862",
     label: "翻译模型",
     url: "https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF/resolve/02969629feae5b30a9c084179517a5de188f8862/Hy-MT3-1.8B-Q8_0.gguf",
     bytes: 1_908_528_448,
     sha256: "03e246991a57d31fe01ac203331e032eabd327ffd0098e570411b811f6119af8",
 };
 
+const ONBOARDING_MARKER: &str = ".onboarding-completed";
+const HF_CACHEDIR_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by huggingface_hub.\n# For information about cache directory tags, see:\n#\thttps://bford.info/cachedir/\n";
+
+#[derive(Debug, Clone)]
+struct ModelLocations {
+    data_dir: PathBuf,
+    hf_cache: PathBuf,
+}
+
+impl ModelLocations {
+    fn current() -> Self {
+        Self {
+            data_dir: crate::data_dir(),
+            hf_cache: hf_cache_dir(),
+        }
+    }
+
+    fn legacy_dir(&self) -> PathBuf {
+        self.data_dir.join("models")
+    }
+}
+
+pub const DEFAULT_ASR_BYTES: u64 = ASR_MODEL.bytes;
+pub const DEFAULT_MT_BYTES: u64 = MT_MODEL.bytes;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DefaultModelState {
+    pub asr_ready: bool,
+    pub mt_ready: bool,
+}
+
+/// 默认模型主缓存目录（Hugging Face hub 缓存目录）。
+pub fn model_cache_dir() -> PathBuf {
+    hf_cache_dir()
+}
+
+pub fn default_models_state() -> DefaultModelState {
+    default_models_state_in(&ModelLocations::current())
+}
+
+/// 首次启动且默认模型未全部就绪、用户也未完成/跳过引导时显示引导页。
+pub fn should_show_onboarding() -> bool {
+    should_show_onboarding_in(&ModelLocations::current())
+}
+
+pub fn complete_onboarding() -> Result<()> {
+    complete_onboarding_in(&crate::data_dir())
+}
+
+/// 直接准备默认 ASR（以及可选 MT）模型，不依赖具体翻译任务。
+/// 总进度按模型字节数加权，已缓存的模型立即复用。
+pub fn ensure_default_models(
+    need_mt: bool,
+    cancel: &AtomicBool,
+    report: &Report<'_>,
+) -> Result<()> {
+    ensure_default_models_in(&ModelLocations::current(), need_mt, cancel, report)
+}
+
+fn resolve_hf_cache_dir(
+    hub_env: Option<std::ffi::OsString>,
+    home_env: Option<std::ffi::OsString>,
+    user_home: Option<std::ffi::OsString>,
+) -> PathBuf {
+    if let Some(dir) = hub_env.filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    if let Some(home) = home_env.filter(|v| !v.is_empty()) {
+        return PathBuf::from(home).join("hub");
+    }
+    let home = user_home
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/"));
+    home.join(".cache/huggingface/hub")
+}
+
+fn hf_cache_dir() -> PathBuf {
+    resolve_hf_cache_dir(
+        std::env::var_os("HF_HUB_CACHE"),
+        std::env::var_os("HF_HOME"),
+        std::env::var_os("HOME"),
+    )
+}
+
+fn default_models_state_in(loc: &ModelLocations) -> DefaultModelState {
+    DefaultModelState {
+        asr_ready: locate_cached(loc, &ASR_MODEL).is_some(),
+        mt_ready: locate_cached(loc, &MT_MODEL).is_some(),
+    }
+}
+
+fn should_show_onboarding_in(loc: &ModelLocations) -> bool {
+    let state = default_models_state_in(loc);
+    !loc.data_dir.join(ONBOARDING_MARKER).is_file() && !(state.asr_ready && state.mt_ready)
+}
+
+fn complete_onboarding_in(base: &Path) -> Result<()> {
+    fs::create_dir_all(base)
+        .with_context(|| format!("无法创建数据目录：{}", base.display()))?;
+    fs::write(base.join(ONBOARDING_MARKER), b"1\n")
+        .with_context(|| format!("无法写入引导标记：{}", base.display()))
+}
+
+fn ensure_default_models_in(
+    loc: &ModelLocations,
+    need_mt: bool,
+    cancel: &AtomicBool,
+    report: &Report<'_>,
+) -> Result<()> {
+    report("准备模型", 0.0);
+    check_cancelled(cancel)?;
+    if need_mt {
+        let asr_end = ASR_MODEL.bytes as f32 / (ASR_MODEL.bytes + MT_MODEL.bytes) as f32;
+        ensure_one_cached(loc, &ASR_MODEL, cancel, report, (0.0, asr_end))?;
+        ensure_one_cached(loc, &MT_MODEL, cancel, report, (asr_end, 1.0))?;
+    } else {
+        ensure_one_cached(loc, &ASR_MODEL, cancel, report, (0.0, 1.0))?;
+    }
+    report("模型已就绪", 1.0);
+    Ok(())
+}
+
 /// 确保本次任务需要的模型就绪，返回 `(ASR 模型路径, 翻译模型路径)`。
 ///
-/// 默认模型缺失时下载到 `crate::data_dir()/models`；翻译模型在输出模式为 `Original`、
-/// 或源语言已明确且与目标语言相同时返回 `None`。总进度覆盖所有需要处理的模型，
-/// 范围 0..=1。取消信号在任何阶段都会被立即响应。
+/// 默认模型优先复用旧目录与 HF 缓存中已有的模型，缺失时下载到 HF 共享缓存目录；
+/// 翻译模型在输出模式为 `Original` 或源语言已明确且与目标语言相同时返回 `None`。
+/// 总进度覆盖所有需要处理的模型，范围 0..=1。取消信号在任何阶段都会被立即响应。
 pub fn ensure_models(
     job: &Job,
     cancel: &AtomicBool,
     report: &Report<'_>,
 ) -> Result<(PathBuf, Option<PathBuf>)> {
     ensure_models_in(
-        &crate::data_dir(),
+        &ModelLocations::current(),
         &ASR_MODEL,
         &MT_MODEL,
         job,
@@ -87,9 +220,9 @@ pub fn ensure_models(
     )
 }
 
-/// [`ensure_models`] 的可测试内核：`base` 为数据目录，两个 spec 便于测试注入。
+/// [`ensure_models`] 的可测试内核：`loc` 指定缓存位置，两个 spec 便于测试注入。
 fn ensure_models_in(
-    base: &Path,
+    loc: &ModelLocations,
     asr_spec: &ModelSpec<'_>,
     mt_spec: &ModelSpec<'_>,
     job: &Job,
@@ -100,11 +233,10 @@ fn ensure_models_in(
     check_cancelled(cancel)?;
     let need_mt = mt_needed(job);
     let span = 1.0 / (1 + usize::from(need_mt)) as f32;
-    let models_dir = base.join("models");
 
     let asr = match &job.asr_model {
         Some(custom) => validate_local(custom, asr_spec.label, cancel, report, (0.0, span))?,
-        None => ensure_one(&models_dir, asr_spec, cancel, report, (0.0, span))?,
+        None => ensure_one_cached(loc, asr_spec, cancel, report, (0.0, span))?,
     };
 
     let mt = if need_mt {
@@ -116,8 +248,8 @@ fn ensure_models_in(
                 report,
                 (span, 1.0),
             )?),
-            None => Some(ensure_one(
-                &models_dir,
+            None => Some(ensure_one_cached(
+                loc,
                 mt_spec,
                 cancel,
                 report,
@@ -179,6 +311,117 @@ fn read_magic(path: &Path) -> std::io::Result<[u8; 4]> {
     let mut magic = [0u8; 4];
     file.read_exact(&mut magic)?;
     Ok(magic)
+}
+
+fn repo_cache_dir(hf_cache: &Path, repo: &str) -> PathBuf {
+    hf_cache.join(format!("models--{}", repo.replace('/', "--")))
+}
+
+fn blob_name(spec: &ModelSpec<'_>) -> String {
+    spec.sha256.to_ascii_lowercase()
+}
+
+/// 只读查找默认模型缓存：旧版 `data_dir()/models` → 固定 revision 快照 → `refs/main` →
+/// 其他快照目录 → 同 sha256 的 HF blob。均只校验字节数，不修改磁盘内容。
+fn locate_cached(loc: &ModelLocations, spec: &ModelSpec<'_>) -> Option<PathBuf> {
+    let legacy = loc.legacy_dir().join(spec.file);
+    if cache_valid(&legacy, spec) {
+        return Some(legacy);
+    }
+    locate_hf_cached(&repo_cache_dir(&loc.hf_cache, spec.repo), spec)
+}
+
+fn locate_hf_cached(repo_dir: &Path, spec: &ModelSpec<'_>) -> Option<PathBuf> {
+    let snapshots_root = repo_dir.join("snapshots");
+    let mut revs: Vec<String> = vec![spec.revision.to_owned()];
+    if let Ok(main_rev) = fs::read_to_string(repo_dir.join("refs/main")) {
+        let main_rev = main_rev.trim();
+        if !main_rev.is_empty() && main_rev != spec.revision {
+            revs.push(main_rev.to_owned());
+        }
+    }
+    if let Ok(entries) = fs::read_dir(&snapshots_root) {
+        let mut extra: Vec<String> = entries
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        extra.sort();
+        for r in extra {
+            if !revs.contains(&r) {
+                revs.push(r);
+            }
+        }
+    }
+    for rev in revs {
+        let path = snapshots_root.join(rev).join(spec.file);
+        if cache_valid(&path, spec) {
+            return Some(path);
+        }
+    }
+    let blob = repo_dir.join("blobs").join(blob_name(spec));
+    if cache_valid(&blob, spec) {
+        return Some(blob);
+    }
+    None
+}
+
+/// 确保默认模型就绪：命中本地或 HF 缓存则直接复用；否则下载并发布到 HF `blobs/` + `snapshots/`。
+/// HF 缓存目录不可创建时回退到旧版 `data_dir()/models` 目录。
+fn ensure_one_cached(
+    loc: &ModelLocations,
+    spec: &ModelSpec<'_>,
+    cancel: &AtomicBool,
+    report: &Report<'_>,
+    seg: (f32, f32),
+) -> Result<PathBuf> {
+    if let Some(path) = locate_cached(loc, spec) {
+        report(&format!("{}已缓存，无需下载", spec.label), seg.1);
+        return Ok(path);
+    }
+    let repo_dir = repo_cache_dir(&loc.hf_cache, spec.repo);
+    let blobs = repo_dir.join("blobs");
+    let hf_ok = fs::create_dir_all(&blobs).is_ok()
+        && fs::create_dir_all(repo_dir.join("snapshots")).is_ok();
+    if !hf_ok {
+        return ensure_one(&loc.legacy_dir(), spec, cancel, report, seg);
+    }
+    let tag = loc.hf_cache.join("CACHEDIR.TAG");
+    if !tag.exists() {
+        let _ = fs::write(tag, HF_CACHEDIR_TAG);
+    }
+
+    let tmp = download(spec, &blobs, cancel, report, seg)?;
+    report(&format!("校验{}", spec.label), seg.1);
+    let blob_path = blobs.join(blob_name(spec));
+    finalize(tmp, &blob_path, spec, cancel)?;
+    let final_path = match link_hf_snapshot(&repo_dir, spec) {
+        Ok(link) => link,
+        Err(_) => blob_path, // 软链接不可用时 blob 本身就是完整可读的模型文件
+    };
+    let refs_main = repo_dir.join("refs/main");
+    if !refs_main.exists()
+        && let Some(refs) = refs_main.parent()
+    {
+        let _ = fs::create_dir_all(refs);
+        let _ = fs::write(refs_main, spec.revision);
+    }
+    report(&format!("{}已就绪", spec.label), seg.1);
+    Ok(final_path)
+}
+
+/// 建立 HF 快照软链接 `snapshots/<revision>/<file> -> ../../blobs/<sha256>`。
+fn link_hf_snapshot(repo_dir: &Path, spec: &ModelSpec<'_>) -> Result<PathBuf> {
+    let snap_dir = repo_dir.join("snapshots").join(spec.revision);
+    fs::create_dir_all(&snap_dir)
+        .with_context(|| format!("无法创建快照目录：{}", snap_dir.display()))?;
+    let link = snap_dir.join(spec.file);
+    if fs::symlink_metadata(&link).is_ok() {
+        fs::remove_file(&link)
+            .with_context(|| format!("无法替换旧快照链接：{}", link.display()))?;
+    }
+    std::os::unix::fs::symlink(format!("../../blobs/{}", blob_name(spec)), &link)
+        .with_context(|| format!("无法创建模型快照链接：{}", link.display()))?;
+    Ok(link)
 }
 
 /// 确保某个默认模型就绪：缓存有效则直接复用，否则下载到临时文件、校验后原子发布。
@@ -433,10 +676,19 @@ mod tests {
     fn tiny_spec<'a>(file: &'a str, url: &'a str, sha256: &'a str, bytes: u64) -> ModelSpec<'a> {
         ModelSpec {
             file,
+            repo: "test/repo",
+            revision: "0123456789abcdef0123456789abcdef01234567",
             url,
             sha256,
             bytes,
             label: "测试模型",
+        }
+    }
+
+    fn loc_in(base: &Path) -> ModelLocations {
+        ModelLocations {
+            data_dir: base.to_path_buf(),
+            hf_cache: base.join("hf-hub"),
         }
     }
 
@@ -593,6 +845,165 @@ mod tests {
     }
 
     #[test]
+    fn onboarding_marker_and_show_rules() {
+        let dir = tempdir().unwrap();
+        let loc = loc_in(dir.path());
+        assert!(should_show_onboarding_in(&loc));
+        let models = dir.path().join("models");
+        fs::create_dir_all(&models).unwrap();
+        let asr = fs::File::create(models.join(ASR_MODEL.file)).unwrap();
+        asr.set_len(ASR_MODEL.bytes).unwrap();
+        assert!(should_show_onboarding_in(&loc)); // only ASR cached
+
+        let mt = fs::File::create(models.join(MT_MODEL.file)).unwrap();
+        mt.set_len(MT_MODEL.bytes).unwrap();
+        assert!(!should_show_onboarding_in(&loc)); // both cached
+
+        fs::remove_file(models.join(MT_MODEL.file)).unwrap();
+        assert!(should_show_onboarding_in(&loc));
+        complete_onboarding_in(dir.path()).unwrap();
+        assert!(!should_show_onboarding_in(&loc)); // dismissed persists
+    }
+
+    #[test]
+    fn ensure_default_models_in_reuses_sparse_cache() {
+        let dir = tempdir().unwrap();
+        let models = dir.path().join("models");
+        fs::create_dir_all(&models).unwrap();
+        for (file, bytes) in [(ASR_MODEL.file, ASR_MODEL.bytes), (MT_MODEL.file, MT_MODEL.bytes)] {
+            fs::File::create(models.join(file)).unwrap().set_len(bytes).unwrap();
+        }
+        let loc = loc_in(dir.path());
+        let cancel = AtomicBool::new(false);
+        let last = Mutex::new(-1.0f32);
+        let report = |_: &str, p: f32| {
+            let mut l = last.lock().unwrap();
+            if p > *l {
+                *l = p;
+            }
+        };
+        ensure_default_models_in(&loc, true, &cancel, &report).unwrap();
+        assert!((*last.lock().unwrap() - 1.0).abs() < f32::EPSILON);
+
+        let cancel_yes = AtomicBool::new(true);
+        assert!(ensure_default_models_in(&loc, true, &cancel_yes, &sink).is_err());
+    }
+
+    #[test]
+    fn hf_cache_dir_env_resolution() {
+        use std::ffi::OsString;
+        let p = |s: &str| Some(OsString::from(s));
+        assert_eq!(
+            resolve_hf_cache_dir(p("/custom/hub"), p("/hfhome"), p("/home/u")),
+            PathBuf::from("/custom/hub")
+        );
+        assert_eq!(
+            resolve_hf_cache_dir(p(""), p("/hfhome"), p("/home/u")),
+            PathBuf::from("/hfhome/hub")
+        );
+        assert_eq!(
+            resolve_hf_cache_dir(None, p(""), p("/home/u")),
+            PathBuf::from("/home/u/.cache/huggingface/hub")
+        );
+        assert_eq!(
+            resolve_hf_cache_dir(None, None, None),
+            PathBuf::from("/.cache/huggingface/hub")
+        );
+    }
+
+    #[test]
+    fn hf_cache_lookup_across_revisions_blobs_and_legacy() {
+        let dir = tempdir().unwrap();
+        let loc = loc_in(dir.path());
+        let content = gguf_bytes(64);
+        let tmp = NamedTempFile::new_in(dir.path()).unwrap();
+        tmp.as_file().write_all(&content).unwrap();
+        let sha = sha256_hex(tmp.path()).unwrap();
+        let spec = tiny_spec("m.gguf", "https://invalid.test/m.gguf", &sha, 64);
+
+        let repo_dir = repo_cache_dir(&loc.hf_cache, spec.repo);
+        assert_eq!(
+            repo_dir.file_name().unwrap().to_str().unwrap(),
+            "models--test--repo"
+        );
+        let blobs = repo_dir.join("blobs");
+        fs::create_dir_all(&blobs).unwrap();
+
+        // 1) blob 存在但无快照软链接：直接命中 blob，不触发网络下载
+        let blob_path = blobs.join(&sha);
+        fs::write(&blob_path, &content).unwrap();
+        let cancel = AtomicBool::new(false);
+        let found = ensure_one_cached(&loc, &spec, &cancel, &sink, (0.0, 1.0)).unwrap();
+        assert_eq!(found, blob_path);
+
+        // 2) 快照在另一个 commit 下 + refs/main 指向它：优先返回快照路径
+        let other_rev = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let other_snap = repo_dir.join("snapshots").join(other_rev);
+        fs::create_dir_all(&other_snap).unwrap();
+        std::os::unix::fs::symlink(format!("../../blobs/{sha}"), other_snap.join("m.gguf")).unwrap();
+        fs::create_dir_all(repo_dir.join("refs")).unwrap();
+        fs::write(repo_dir.join("refs/main"), other_rev).unwrap();
+        assert_eq!(locate_cached(&loc, &spec).unwrap(), other_snap.join("m.gguf"));
+
+        // 3) refs/main 指向的目录里没有该文件时，也能扫描到其他 revision 快照
+        fs::write(repo_dir.join("refs/main"), "cccccccccccccccccccccccccccccccccccccccc").unwrap();
+        assert_eq!(locate_cached(&loc, &spec).unwrap(), other_snap.join("m.gguf"));
+
+        // 4) 旧版目录中的模型优先级最高
+        let legacy = loc.legacy_dir();
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("m.gguf"), &content).unwrap();
+        assert_eq!(locate_cached(&loc, &spec).unwrap(), legacy.join("m.gguf"));
+    }
+
+    #[test]
+    fn hf_publish_layout_links_snapshot_and_onboarding_recognizes_it() {
+        let dir = tempdir().unwrap();
+        let loc = loc_in(dir.path());
+        let content = gguf_bytes(64);
+        let repo_dir = repo_cache_dir(&loc.hf_cache, ASR_MODEL.repo);
+        let blobs = repo_dir.join("blobs");
+        fs::create_dir_all(&blobs).unwrap();
+
+        // 直接校验真实 spec 的 blob 命名/软链接规则（使用 tiny_spec 的 64 字节小文件测 IO）
+        let tmp = NamedTempFile::new_in(&blobs).unwrap();
+        tmp.as_file().write_all(&content).unwrap();
+        let sha = sha256_hex(tmp.path()).unwrap();
+        let spec = tiny_spec("m.gguf", "https://invalid.test/m.gguf", &sha, 64);
+        let blob_final = blobs.join(blob_name(&spec));
+        let cancel = AtomicBool::new(false);
+        finalize(tmp, &blob_final, &spec, &cancel).unwrap();
+        let link = link_hf_snapshot(&repo_dir, &spec).unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(
+            fs::read_link(&link).unwrap(),
+            PathBuf::from(format!("../../blobs/{sha}"))
+        );
+        assert_eq!(fs::read(&link).unwrap(), content);
+
+        // 默认模型快照若在 HF 缓存中就绪，onboarding 不显示（用稀疏文件匹配真实字节数）
+        for s in [&ASR_MODEL, &MT_MODEL] {
+            let rdir = repo_cache_dir(&loc.hf_cache, s.repo);
+            let bdir = rdir.join("blobs");
+            fs::create_dir_all(&bdir).unwrap();
+            let bpath = bdir.join(blob_name(s));
+            fs::File::create(&bpath).unwrap().set_len(s.bytes).unwrap();
+            let sdir = rdir.join("snapshots").join(s.revision);
+            fs::create_dir_all(&sdir).unwrap();
+            std::os::unix::fs::symlink(
+                format!("../../blobs/{}", blob_name(s)),
+                sdir.join(s.file),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            default_models_state_in(&loc),
+            DefaultModelState { asr_ready: true, mt_ready: true }
+        );
+        assert!(!should_show_onboarding_in(&loc));
+    }
+
+    #[test]
     fn curl_hint_maps_common_codes() {
         assert!(curl_hint(Some(6)).contains("域名"));
         assert!(curl_hint(Some(22)).contains("404"));
@@ -620,7 +1031,7 @@ mod tests {
             }
         };
         let (asr, mt) = ensure_models_in(
-            dir.path(),
+            &loc_in(dir.path()),
             &asr_spec,
             &mt_spec,
             &job(Mode::Bilingual, "auto", "zh"),
@@ -650,7 +1061,7 @@ mod tests {
             (Mode::Bilingual, "ZH", "zh"),
         ] {
             let (asr, mt) = ensure_models_in(
-                dir.path(),
+                &loc_in(dir.path()),
                 &asr_spec,
                 &mt_spec,
                 &job(mode, source, target),

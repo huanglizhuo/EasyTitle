@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 cargo build --locked -p tr-core --bin tr-sub
 cli="$PWD/target/debug/tr-sub"
-work="$(mktemp -d "${TMPDIR:-/tmp}/lightsub.XXXXXXXX")"
+work="$(mktemp -d "${TMPDIR:-/tmp}/easytitle.XXXXXXXX")"
 echo "测试文件保存在 $work"
 cd "$work"
 say -v Samantha -r 155 -o en.aiff "Welcome to the mountains. Today, we're going to explore a beautiful lake. Please remember to bring some water."

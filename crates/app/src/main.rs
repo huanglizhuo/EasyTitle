@@ -1,4 +1,4 @@
-//! 轻幕 V0.1 —— macOS 本地字幕工具:视频/音频 → 本地识别 + 本地翻译 → SRT/VTT/TXT。
+//! EasyTitle V0.1 —— macOS 本地字幕工具:视频/音频 → 本地识别 + 本地翻译 → SRT/VTT/TXT。
 //! GUI 采用 GPUI 0.3 原生渲染;转换任务运行在独立线程，进度经 mpsc 回传主线程。
 
 use std::{
@@ -24,7 +24,7 @@ use gpui::{
     WindowOptions, anchored, deferred, div, prelude::*, px, relative, rgb, rgba, size,
 };
 use gpui_platform::application;
-use tr_core::{Format, Job, Mode, SOURCES, TARGETS};
+use tr_core::{DEFAULT_ASR_BYTES, DEFAULT_MT_BYTES, Format, Job, Mode, SOURCES, TARGETS};
 
 // 品牌色:暖白底色，湛青点缀。
 const BG: u32 = 0xF7F4EF;
@@ -49,8 +49,8 @@ const MEDIA_EXTS: &[&str] = &[
 ];
 const DEFAULT_ASR: &str = "默认 · Cohere Transcribe 2 (2B) · Q8_0";
 const DEFAULT_MT: &str = "默认 · Hy-MT3-1.8B · Q8_0";
-const DOWNLOAD_HINT: &str = "默认模型按需下载，合计约 4.22 GB。可选择同系列的 GGUF 量化模型。";
-const DEFAULT_ASR_BYTES: u64 = 2_313_732_064;
+const DOWNLOAD_HINT: &str =
+    "默认模型与 Hugging Face 共享缓存目录，已有模型自动复用，也可选本地 GGUF。";
 
 /// 后台线程 → UI 线程的消息。
 enum Msg {
@@ -59,6 +59,35 @@ enum Msg {
     BatchFailed(String),
     BatchDone,
     Disconnected,
+}
+
+enum ModelMsg {
+    Progress(String, f32),
+    Done(Result<(), String>),
+}
+
+struct Onboarding {
+    include_mt: bool,
+    downloading: bool,
+    cancelling: bool,
+    stage: String,
+    progress: f32,
+    error: Option<String>,
+    cancel: Option<Arc<AtomicBool>>,
+}
+
+impl Onboarding {
+    fn new() -> Self {
+        Self {
+            include_mt: true,
+            downloading: false,
+            cancelling: false,
+            stage: String::new(),
+            progress: 0.0,
+            error: None,
+            cancel: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -110,6 +139,9 @@ struct AppView {
     worker: Option<thread::JoinHandle<()>>,
     job_task: Option<Task<()>>,
     pick_task: Option<Task<()>>,
+    onboarding: Option<Onboarding>,
+    model_worker: Option<thread::JoinHandle<()>>,
+    model_task: Option<Task<()>>,
     drag_hover: bool,
 }
 
@@ -118,8 +150,16 @@ impl Drop for AppView {
         if let Some(flag) = &self.cancel {
             flag.store(true, Ordering::Relaxed);
         }
-        // Give the worker time to reap FFmpeg, CrispASR or llama-server before exit.
+        if let Some(ob) = &self.onboarding
+            && let Some(flag) = &ob.cancel
+        {
+            flag.store(true, Ordering::Relaxed);
+        }
+        // Give the worker time to reap FFmpeg, CrispASR, curl or llama-server before exit.
         if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        if let Some(worker) = self.model_worker.take() {
             let _ = worker.join();
         }
     }
@@ -146,6 +186,9 @@ impl AppView {
             worker: None,
             job_task: None,
             pick_task: None,
+            onboarding: tr_core::should_show_onboarding().then(Onboarding::new),
+            model_worker: None,
+            model_task: None,
             drag_hover: false,
         }
     }
@@ -483,6 +526,472 @@ impl AppView {
         cx.notify();
     }
 
+    fn open_model_download(this: &mut Self, cx: &mut Context<Self>) {
+        if this.model_worker.is_some() {
+            return;
+        }
+        this.onboarding = Some(Onboarding::new());
+        cx.notify();
+    }
+
+    fn dismiss_onboarding(&mut self, cx: &mut Context<Self>) {
+        if self.onboarding.as_ref().is_some_and(|ob| ob.downloading) {
+            return;
+        }
+        if let Err(err) = tr_core::complete_onboarding() {
+            self.notice = Some(format!("无法保存引导状态：{err:#}"));
+        }
+        self.onboarding = None;
+        self.menu = Menu::Closed;
+        cx.notify();
+    }
+
+    fn toggle_onboarding_mt(&mut self, cx: &mut Context<Self>) {
+        if let Some(ob) = &mut self.onboarding
+            && !ob.downloading
+        {
+            ob.include_mt = !ob.include_mt;
+            cx.notify();
+        }
+    }
+
+    fn cancel_onboarding_download(&mut self, cx: &mut Context<Self>) {
+        if let Some(ob) = &mut self.onboarding
+            && ob.downloading
+            && !ob.cancelling
+        {
+            if let Some(flag) = &ob.cancel {
+                flag.store(true, Ordering::Relaxed);
+            }
+            ob.cancelling = true;
+            ob.stage = "正在取消下载…".to_owned();
+            cx.notify();
+        }
+    }
+
+    fn finish_model_download(&mut self, result: Result<(), String>, cx: &mut Context<Self>) {
+        if let Some(worker) = self.model_worker.take() {
+            let _ = worker.join();
+        }
+        let Some(ob) = &mut self.onboarding else {
+            cx.notify();
+            return;
+        };
+        ob.cancel = None;
+        ob.downloading = false;
+        match result {
+            Ok(()) => {
+                if let Err(err) = tr_core::complete_onboarding() {
+                    self.notice = Some(format!("无法保存引导状态：{err:#}"));
+                }
+                self.onboarding = None;
+            }
+            Err(err) => {
+                let cancelled = ob.cancelling || err.contains("已取消");
+                ob.cancelling = false;
+                ob.progress = 0.0;
+                ob.stage.clear();
+                ob.error = if cancelled { None } else { Some(err) };
+            }
+        }
+        cx.notify();
+    }
+
+    fn start_onboarding_download(&mut self, cx: &mut Context<Self>) {
+        let Some(ob) = &self.onboarding else {
+            return;
+        };
+        if ob.downloading || self.model_worker.is_some() {
+            return;
+        }
+        let need_mt = ob.include_mt;
+        let state = tr_core::default_models_state();
+        if state.asr_ready && (!need_mt || state.mt_ready) {
+            let _ = tr_core::complete_onboarding();
+            self.onboarding = None;
+            cx.notify();
+            return;
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let (tx, rx) = mpsc::channel::<ModelMsg>();
+        self.model_worker = Some(thread::spawn(move || {
+            let report = |stage: &str, progress: f32| {
+                let _ = tx.send(ModelMsg::Progress(stage.to_string(), progress));
+            };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                tr_core::ensure_default_models(need_mt, &worker_cancel, &report)
+            }))
+            .map_err(|panic| panic_message(&panic))
+            .and_then(|r| r.map_err(|err| format!("{err:#}")));
+            let _ = tx.send(ModelMsg::Done(result));
+        }));
+
+        if let Some(ob) = &mut self.onboarding {
+            ob.downloading = true;
+            ob.cancelling = false;
+            ob.error = None;
+            ob.progress = 0.0;
+            ob.stage = "正在连接下载服务器…".to_owned();
+            ob.cancel = Some(cancel);
+        }
+        cx.notify();
+
+        self.model_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                match rx.try_recv() {
+                    Ok(ModelMsg::Progress(stage, progress)) => {
+                        if this
+                            .update(cx, |v, cx| {
+                                if let Some(ob) = &mut v.onboarding
+                                    && !ob.cancelling
+                                {
+                                    ob.stage = stage;
+                                    ob.progress = progress;
+                                }
+                                cx.notify();
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Ok(ModelMsg::Done(result)) => {
+                        let _ = this.update(cx, |v, cx| v.finish_model_download(result, cx));
+                        return;
+                    }
+                    Err(TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(100))
+                            .await;
+                    }
+                    Err(TryRecvError::Disconnected) => {
+                        let _ = this.update(cx, |v, cx| {
+                            v.finish_model_download(Err("下载线程意外退出".into()), cx)
+                        });
+                        return;
+                    }
+                }
+            }
+        }));
+    }
+
+    fn onboarding_view(&mut self, cx: &mut Context<Self>) -> Div {
+        let state = tr_core::default_models_state();
+        let (downloading, cancelling, include_mt, progress, stage, error) = match &self.onboarding {
+            Some(ob) => (
+                ob.downloading,
+                ob.cancelling,
+                ob.include_mt,
+                ob.progress.clamp(0.0, 1.0),
+                ob.stage.clone(),
+                ob.error.clone(),
+            ),
+            None => return div(),
+        };
+        let need_asr = !state.asr_ready;
+        let need_mt = include_mt && !state.mt_ready;
+        let remaining_bytes =
+            (if need_asr { DEFAULT_ASR_BYTES } else { 0 }) + (if need_mt { DEFAULT_MT_BYTES } else { 0 });
+        let pct = (progress * 100.).round() as u32;
+        let go_label = if remaining_bytes == 0 {
+            "完成，开始使用".to_owned()
+        } else if need_asr && need_mt {
+            format!("下载全部模型（{}）", gb_text(remaining_bytes))
+        } else if need_asr {
+            format!("下载识别模型（{}）", gb_text(remaining_bytes))
+        } else {
+            format!("下载翻译模型（{}）", gb_text(remaining_bytes))
+        };
+
+        let model_row = |title: &'static str, sub: &'static str, ready: bool, pending: bool| {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(title),
+                        )
+                        .child(div().text_xs().text_color(rgb(TEXT_DIM)).child(sub)),
+                )
+                .child(
+                    div()
+                        .px_2p5()
+                        .py_1()
+                        .rounded_full()
+                        .text_xs()
+                        .when(ready, |el| {
+                            el.bg(rgb(TEAL_SOFT))
+                                .text_color(rgb(TEAL_DARK))
+                                .child("已就绪")
+                        })
+                        .when(!ready && pending, |el| {
+                            el.bg(rgba(0x0F766E14))
+                                .text_color(rgb(TEAL_DARK))
+                                .child("待下载")
+                        })
+                        .when(!ready && !pending, |el| {
+                            el.text_color(rgb(TEXT_FAINT)).child("暂不下载")
+                        }),
+                )
+        };
+
+        let mut card = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_3p5()
+            .p_4()
+            .rounded_xl()
+            .bg(rgb(CARD))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .child(model_row(
+                "语音识别模型",
+                "Cohere Transcribe 2 · Q8_0 · 识别音频中的人声",
+                state.asr_ready,
+                need_asr,
+            ));
+
+        if !state.mt_ready {
+            card = card.child(div().h(px(1.)).bg(rgb(BORDER))).child(model_row(
+                "翻译模型",
+                "Hy-MT3-1.8B · Q8_0 · 译文与双语字幕所需",
+                state.mt_ready,
+                need_mt,
+            ));
+            let toggle = div()
+                .id("onb-toggle-mt")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .text_sm()
+                .child(
+                    div()
+                        .size(px(18.))
+                        .flex_shrink_0()
+                        .rounded_sm()
+                        .border_1()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(12.))
+                        .when(include_mt, |el| {
+                            el.bg(rgb(TEAL))
+                                .border_color(rgb(TEAL))
+                                .text_color(rgb(0xFFFFFF))
+                                .child("✓")
+                        })
+                        .when(!include_mt, |el| {
+                            el.bg(rgb(CARD)).border_color(rgb(0xC8C0B2))
+                        }),
+                )
+                .child("同时下载翻译模型（推荐）");
+            card = card.child(if downloading {
+                toggle.opacity(0.6)
+            } else {
+                toggle.cursor_pointer()
+                    .hover(|el| el.text_color(rgb(TEAL_DARK)))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.toggle_onboarding_mt(cx);
+                    }))
+            });
+        }
+
+        let mut panel = div()
+            .w_full()
+            .max_w(px(560.))
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(22.))
+                            .font_weight(FontWeight::BOLD)
+                            .child("下载本地模型，开始使用"),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(TEXT_DIM))
+                            .child("模型只需下载一次。之后语音识别与翻译均在本机离线运行，不会上传你的音视频。"),
+                    ),
+            )
+            .child(card);
+
+        if downloading {
+            panel = panel.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_4()
+                    .rounded_xl()
+                    .bg(rgb(CARD))
+                    .border_1()
+                    .border_color(rgb(TEAL_BORDER))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .child(if stage.is_empty() {
+                                        "正在下载…".to_owned()
+                                    } else {
+                                        stage
+                                    }),
+                            )
+                            .child(div().text_sm().text_color(rgb(TEAL)).child(format!("{pct}%"))),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(6.))
+                            .rounded_full()
+                            .bg(rgb(TRACK))
+                            .flex()
+                            .items_center()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(progress))
+                                    .rounded_full()
+                                    .bg(rgb(TEAL)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(TEXT_FAINT))
+                                    .child("下载中断后可重新点击下载，已完成的模型会自动复用"),
+                            )
+                            .child(
+                                div()
+                                    .id("onb-cancel")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(rgb(BORDER))
+                                    .text_xs()
+                                    .when(!cancelling, |el| {
+                                        el.cursor_pointer()
+                                            .text_color(rgb(TEXT_DIM))
+                                            .hover(|e| e.border_color(rgb(RED)).text_color(rgb(RED)))
+                                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                                this.cancel_onboarding_download(cx);
+                                            }))
+                                    })
+                                    .when(cancelling, |el| el.text_color(rgb(TEXT_FAINT)))
+                                    .child(if cancelling { "正在取消…" } else { "取消下载" }),
+                            ),
+                    ),
+            );
+        } else {
+            if let Some(err) = error {
+                panel = panel.child(
+                    div()
+                        .w_full()
+                        .p_3()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(rgb(RED_BORDER))
+                        .bg(rgb(RED_SOFT))
+                        .text_sm()
+                        .text_color(rgb(RED))
+                        .child(err),
+                );
+            }
+            panel = panel
+                .child(
+                    div()
+                        .id("onb-go")
+                        .w_full()
+                        .h(px(46.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_lg()
+                        .bg(rgb(TEAL))
+                        .text_color(rgb(0xFFFFFF))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .hover(|el| el.bg(rgb(TEAL_DARK)))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.start_onboarding_download(cx);
+                        }))
+                        .child(go_label),
+                )
+                .when(remaining_bytes > 0, |el| {
+                    el.child(
+                        div()
+                            .id("onb-skip")
+                            .w_full()
+                            .h(px(40.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .bg(rgb(CARD))
+                            .text_sm()
+                            .text_color(rgb(TEXT_DIM))
+                            .cursor_pointer()
+                            .hover(|el| el.border_color(rgb(TEAL)).text_color(rgb(TEAL_DARK)))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.dismiss_onboarding(cx);
+                            }))
+                            .child("暂不下载，进入应用稍后按需下载"),
+                    )
+                });
+        }
+
+        panel.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .text_xs()
+                .text_color(rgb(TEXT_FAINT))
+                .child(format!(
+                    "缓存目录（与 Hugging Face 共享）：{}",
+                    tr_core::model_cache_dir().display()
+                ))
+                .child("已有的 Hugging Face 缓存模型会自动复用；也可在「高级设置」选择本地 GGUF。"),
+        )
+    }
+
     fn header() -> Div {
         div()
             .flex()
@@ -500,7 +1009,7 @@ impl AppView {
                     .text_size(px(18.))
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(0xFFFFFF))
-                    .child("轻"),
+                    .child("E"),
             )
             .child(
                 div()
@@ -510,7 +1019,7 @@ impl AppView {
                         div()
                             .text_size(px(19.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("轻幕"),
+                            .child("EasyTitle"),
                     )
                     .child(
                         div()
@@ -906,6 +1415,25 @@ impl AppView {
                     Self::reset_mt,
                     cx,
                 ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(TEXT_FAINT))
+                                .child("需要提前下载默认模型？"),
+                        )
+                        .child(self.chip(
+                            "models-download",
+                            "下载默认模型",
+                            Self::open_model_download,
+                            cx,
+                        )),
+                )
                 .child(self.setting_row(
                     ("out-pick", "out-reset", "输出目录"),
                     match &self.output_dir {
@@ -1122,6 +1650,7 @@ impl AppView {
 impl Render for AppView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let running = self.queue.running().is_some();
+        let onb = self.onboarding.is_some();
         let mode_idx = match self.mode {
             Mode::Original => 0,
             Mode::Translated => 1,
@@ -1132,10 +1661,108 @@ impl Render for AppView {
             Format::Vtt => 1,
             Format::Txt => 2,
         };
+        let content = if onb {
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(640.))
+                        .px_8()
+                        .py_5()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_4()
+                        .child(Self::header())
+                        .child(self.onboarding_view(cx)),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .id("scroll")
+                .overflow_y_scroll()
+                .flex_grow(1.)
+                .min_h(px(0.))
+                .flex()
+                .flex_col()
+                .items_center()
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(640.))
+                        .px_8()
+                        .py_5()
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .gap_4()
+                        .child(Self::header())
+                        .child(self.drop_card(cx))
+                        .when(!self.queue.items.is_empty(), |el| {
+                            el.child(self.queue_panel(cx))
+                        })
+                        .when_some(self.notice.clone(), |el, msg| {
+                            el.child(self.notice_panel(msg, cx))
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap_4()
+                                .child(self.lang_col(Which::Source, cx))
+                                .child(self.lang_col(Which::Target, cx)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap_5()
+                                .child(Self::control_col(
+                                    "字幕内容",
+                                    self.segmented(
+                                        "mode-seg",
+                                        &["仅原文", "仅译文", "双语"],
+                                        mode_idx,
+                                        Self::pick_mode,
+                                        cx,
+                                    ),
+                                ))
+                                .child(Self::control_col(
+                                    "输出格式",
+                                    self.segmented(
+                                        "format-seg",
+                                        &["SRT", "VTT", "TXT"],
+                                        format_idx,
+                                        Self::pick_format,
+                                        cx,
+                                    ),
+                                )),
+                        )
+                        .child(self.advanced(cx))
+                        .child(self.action(cx))
+                        .child(if running {
+                            div()
+                        } else {
+                            div()
+                                .pt_2()
+                                .text_center()
+                                .text_xs()
+                                .text_color(rgb(TEXT_FAINT))
+                                .child("EasyTitle v0.1 · 识别与翻译均在本机完成")
+                        }),
+                )
+                .into_any_element()
+        };
         div()
             .id("root")
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                this.enqueue(paths.paths().iter().cloned(), cx);
+                if this.onboarding.is_none() {
+                    this.enqueue(paths.paths().iter().cloned(), cx);
+                }
             }))
             .font_family("PingFang SC")
             .size_full()
@@ -1149,80 +1776,20 @@ impl Render for AppView {
             }))
             .child(
                 div()
-                    .id("scroll")
-                    .overflow_y_scroll()
+                    .id("content")
                     .flex_grow(1.)
                     .min_h(px(0.))
+                    .w_full()
                     .flex()
                     .flex_col()
-                    .items_center()
-                    .child(
-                        div()
-                            .w_full()
-                            .max_w(px(640.))
-                            .px_8()
-                            .py_5()
-                            .flex_none()
-                            .flex()
-                            .flex_col()
-                            .gap_4()
-                            .child(Self::header())
-                            .child(self.drop_card(cx))
-                            .when(!self.queue.items.is_empty(), |el| {
-                                el.child(self.queue_panel(cx))
-                            })
-                            .when_some(self.notice.clone(), |el, msg| {
-                                el.child(self.notice_panel(msg, cx))
-                            })
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .gap_4()
-                                    .child(self.lang_col(Which::Source, cx))
-                                    .child(self.lang_col(Which::Target, cx)),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .gap_5()
-                                    .child(Self::control_col(
-                                        "字幕内容",
-                                        self.segmented(
-                                            "mode-seg",
-                                            &["仅原文", "仅译文", "双语"],
-                                            mode_idx,
-                                            Self::pick_mode,
-                                            cx,
-                                        ),
-                                    ))
-                                    .child(Self::control_col(
-                                        "输出格式",
-                                        self.segmented(
-                                            "format-seg",
-                                            &["SRT", "VTT", "TXT"],
-                                            format_idx,
-                                            Self::pick_format,
-                                            cx,
-                                        ),
-                                    )),
-                            )
-                            .child(self.advanced(cx))
-                            .child(self.action(cx))
-                            .child(if running {
-                                div()
-                            } else {
-                                div()
-                                    .pt_2()
-                                    .text_center()
-                                    .text_xs()
-                                    .text_color(rgb(TEXT_FAINT))
-                                    .child("轻幕 v0.1 · 识别与翻译均在本机完成")
-                            }),
-                    ),
+                    .when(onb, |el| el.overflow_y_scroll())
+                    .child(content),
             )
     }
+}
+
+fn gb_text(bytes: u64) -> String {
+    format!("{:.2} GB", bytes as f64 / 1e9)
 }
 
 fn file_label(path: Option<&Path>, default: &str) -> String {
@@ -1457,7 +2024,7 @@ fn main() {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     titlebar: Some(TitlebarOptions {
-                        title: Some(SharedString::from("轻幕")),
+                        title: Some(SharedString::from("EasyTitle")),
                         ..Default::default()
                     }),
                     window_min_size: Some(size(px(660.), px(620.))),

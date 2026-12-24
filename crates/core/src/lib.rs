@@ -1,4 +1,4 @@
-//! LightSub 本地字幕工具核心: 模型准备 → 语音识别 → 翻译 → 渲染 → 原子落盘.
+//! EasyTitle 本地字幕工具核心: 模型准备 → 语音识别 → 翻译 → 渲染 → 原子落盘.
 
 use std::{
     io::Write,
@@ -79,7 +79,11 @@ pub const TARGETS: &[(&str, &str)] = &[
 pub type Report<'a> = dyn Fn(&str, f32) + Sync + 'a; // Chinese stage text, progress 0..=1
 
 mod models;
-pub use models::ensure_models;
+pub use models::{
+    DEFAULT_ASR_BYTES, DEFAULT_MT_BYTES, DefaultModelState, complete_onboarding,
+    default_models_state, ensure_default_models, ensure_models, model_cache_dir,
+    should_show_onboarding,
+};
 
 pub fn run(job: &Job, cancel: &AtomicBool, report: &Report<'_>) -> Result<PathBuf> {
     run_with_session(job, &mut None, cancel, report)
@@ -204,7 +208,7 @@ pub fn data_dir() -> PathBuf {
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/"));
-    home.join("Library/Application Support/LightSub")
+    home.join("Library/Application Support/EasyTitle")
 }
 
 pub mod recognize; // pub fn recognize(job: &Job, model: &std::path::Path, cancel: &AtomicBool, report: &Report<'_>) -> Result<Vec<Cue>> // progress 0..1
