@@ -849,7 +849,7 @@ fn first_str<'a>(o: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
 }
 
 /// Join word texts, spacing only where the script needs it: no space around
-/// CJK/Thai characters and none before attaching punctuation.
+/// Chinese, Japanese or Thai characters and none before attaching punctuation.
 fn join_words<'a, I: IntoIterator<Item = &'a str>>(parts: I) -> String {
     let mut out = String::new();
     for p in parts {
@@ -897,8 +897,8 @@ fn needs_space(prev: &str, next: &str) -> bool {
     !(is_tight(pc) || is_tight(nc) || JOIN_TIGHT_HEAD.contains(nc))
 }
 
-/// Split text into timing units: latin words (punctuation attached) and
-/// single CJK characters.
+/// Split text into timing units: space-separated words (punctuation attached)
+/// and single Chinese/Japanese characters.
 fn split_units(text: &str) -> Vec<String> {
     let mut units: Vec<String> = Vec::new();
     let mut latin = String::new();
@@ -907,7 +907,7 @@ fn split_units(text: &str) -> Vec<String> {
             if !latin.is_empty() {
                 units.push(std::mem::take(&mut latin));
             }
-        } else if is_wide(c) {
+        } else if is_wide(c) && !is_hangul(c) {
             if !latin.is_empty() {
                 units.push(std::mem::take(&mut latin));
             }
@@ -971,10 +971,15 @@ fn is_wide(c: char) -> bool {
     )
 }
 
-/// Scripts written without inter-word spaces (CJK and Thai).
+/// Korean is wide like CJK but separates words with spaces.
+fn is_hangul(c: char) -> bool {
+    matches!(c as u32, 0x1100..=0x11FF | 0x3131..=0x318E | 0xA960..=0xA97F | 0xAC00..=0xD7FF)
+}
+
+/// Scripts written without inter-word spaces (Chinese, Japanese and Thai).
 fn is_tight(c: char) -> bool {
     let u = c as u32;
-    is_wide(c) || (0x0E00..=0x0E7F).contains(&u)
+    (is_wide(c) && !is_hangul(c)) || (0x0E00..=0x0E7F).contains(&u)
 }
 
 // ---- tests ------------------------------------------------------------------
@@ -1090,6 +1095,18 @@ mod tests {
                 cue(2250, 3000, "再见。", None),
             ]
         );
+    }
+
+    #[test]
+    fn korean_keeps_spaces_with_and_without_word_timing() {
+        let timed = r#"[{"start": 0.0, "end": 2.0, "text": "우리 가족은 왔습니다.", "words": [
+            {"word": "우리", "start": 0.0, "end": 0.5},
+            {"word": "가족은", "start": 0.5, "end": 1.0},
+            {"word": "왔습니다.", "start": 1.0, "end": 2.0}]}]"#;
+        let plain = r#"[{"start": 0.0, "end": 2.0, "text": "우리 가족은 왔습니다."}]"#;
+        for json in [timed, plain] {
+            assert_eq!(parse_asr(json).unwrap()[0].text, "우리 가족은 왔습니다.");
+        }
     }
 
     #[test]
