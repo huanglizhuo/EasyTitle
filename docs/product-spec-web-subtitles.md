@@ -14,6 +14,8 @@
 | 最低配置 | 16GB 内存 |
 | 识别模型 | 默认 Cohere Transcribe 2（2B），可选 Cohere Transcribe 2 nano |
 
+> 2026-12-25：当前实现范围为阶段 0–3 且只支持 Chrome，见[实现计划 §1.4](./implementation-plan-web-subtitles.md)。Edge 留待以后。
+
 ---
 
 ## 1. 定位
