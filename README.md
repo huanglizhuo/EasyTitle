@@ -1,6 +1,19 @@
 # EasyTitle
 
+[![SLOC](https://api.octocounts.com/badge/huanglizhuo/EasyTitle)](https://octocounts.com/github/huanglizhuo/EasyTitle)
+
 在 Apple Silicon Mac 上本地生成字幕。Rust 和 GPUI 负责桌面界面，命令行工具 `tr-sub` 使用同一套处理流程。FFmpeg 提取 16 kHz 单声道音频，[CrispASR](https://github.com/CrispStrobe/CrispASR) 转写，[llama.cpp](https://github.com/ggml-org/llama.cpp) 在回环地址上运行翻译模型。原文模式跳过翻译。
+
+![EasyTitle 界面截图](docs/screenshot.png)
+
+## 功能介绍
+
+- **完全本地运行，保护隐私**：语音识别（Cohere Transcribe 2）与翻译（Hy-MT3-1.8B）均在本机完成，不依赖云端 API；内置静态 FFmpeg 与 `llama-server`，开箱即用。
+- **多语言识别与翻译**：支持自动检测及 14 种输入语言（中、英、日、韩、法、德、西等），可翻译为简体中文、英、日、韩、法、俄、泰、越等 16 种目标语言。
+- **三种字幕内容与三种格式**：支持仅原文、仅译文、双语对照；导出格式支持 SRT、VTT 和 TXT。
+- **批量队列与并发处理**：拖入多个视频或音频文件批量处理，后台预提取音频并完成识别，复用本地翻译服务依次生成字幕，可在高级设置调整识别并发。
+- **识别缓存与断点复用**：相同源文件与识别参数自动复用已缓存的转写结果；默认模型存放在 Hugging Face 缓存目录，与 `hf download` 等工具共享，避免重复下载。
+- **桌面 GUI 与命令行双入口**：既提供 GPUI 桌面应用（支持拖拽、进度展示、模型下载引导），也提供 `tr-sub` 命令行工具便于脚本集成。
 
 ## 本机使用
 
