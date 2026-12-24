@@ -5,7 +5,7 @@
 - **配套文档**：[PRD](./product-spec-web-subtitles.md)、[分阶段实现计划](./implementation-plan-web-subtitles.md)
 - **代码基线**：`main`（`tr-core`、`tr-desktop`；GPUI `=0.3.0`；CrispASR v0.8.60；FFmpeg 9.1；llama.cpp b13683）
 
-文中标为「**待验证**」的内容还没有实测依据，由计划的阶段 0 给出结论。
+文中标为「**待验证**」的内容还没有实测依据。阶段 0 的结论见[实验记录](./spike-web-subtitles.md)。
 
 当前实现范围为阶段 0–3 且只支持 Chrome，见[实现计划 §1.4](./implementation-plan-web-subtitles.md)。文中的 Edge 内容留待以后。
 
@@ -51,7 +51,9 @@
 | FFmpeg 通过 `-headers` 传 Cookie | 会把 Cookie 原样发给重定向后的其他主机。**因此不传 Cookie** |
 | 严格 CSP + Trusted Types 页面 | `popover` + 封闭 Shadow DOM + `adoptedStyleSheets` 正常显示 |
 
-**待验证**：B站、直播、播放器在 Worker 中运行、Popover 能否盖住 `<video>` 自身全屏（自动化浏览器拒绝进入全屏，未得到结果）、16GB 机型延迟。
+阶段 0 补充（2026-12-25）：B站可以截取；Popover 能盖住容器全屏与 `<video>` 自身全屏。
+
+**待验证**：直播、播放器在 Worker 中运行、16GB 机型延迟、YouTube 连续播放（全新临时 profile 约 60 秒后停播，与扩展无关）。
 
 ---
 
@@ -161,9 +163,9 @@ extension/              可直接「加载已解压」，无构建步骤
 
 - 有独立音频缓冲时只取音频；只有音视频合并的缓冲时才取它。
 - 每个缓冲保留初始化段和最近 16MB 数据，供用户中途开启时回放。未开启字幕时，数据不离开 MAIN world。
-- 淘汰旧数据时必须从完整分片的边界开始保留。对被任意切分的 append，如何找到边界属于**待验证**项；找不到时，从开启时刻的下一个完整分片开始。
+- 淘汰旧数据时必须从完整分片的边界开始保留。append 可能被任意切分，因此按内容查找边界：WebM 找 Cluster 并核对其 Timestamp，MP4 找 `moof` 并核对 `mfhd` 与后续 box。找不到时，从开启时刻的下一个完整分片开始。
 - `mode === "sequence"` 或 `srcObject` 为 `MediaSourceHandle`（播放器在 Worker 中运行）时，不截取，转标签页声音。
-- `encrypted` 事件或 `video.mediaKeys` 非空时，报告 `DRM` 并停止截取。
+- `encrypted` 事件或 `video.mediaKeys` 非空时，报告 `DRM`，停止截取并丢弃已保留的数据。`encrypted` 在初始化段写入之后才触发，`mediaKeys` 更早，两者都要检查。
 
 MAIN world 与页面共享环境，页面可以伪造这些消息。下游一律把数据当作不可信媒体处理（§9）。
 
@@ -189,7 +191,7 @@ MAIN world 与页面共享环境，页面可以伪造这些消息。下游一律
 1. `<video>` 的 `textTracks` 中 `subtitles` / `captions` 轨。把 `mode` 设为 `hidden` 后读取 `cues`，结束时恢复。
 2. YouTube、B站适配：从页面自己发起的字幕请求响应中读取，不自行构造接口请求。两者各为一个小文件，失效时自动进入下一来源。
 
-具体可行性**待验证**。读到的字幕以 `cues` 消息发给 host，仅做翻译。
+阶段 0 中页面的字幕响应可以读到，但未登录时 YouTube 返回空内容，B站列表为空；登录后是否可行**待验证**。读到的字幕以 `cues` 消息发给 host，仅做翻译。
 
 ### 4.6 标签页声音
 
@@ -206,7 +208,7 @@ MAIN world 与页面共享环境，页面可以伪造这些消息。下游一律
 - 一个 `div[popover=manual]` 挂在 `document.documentElement`，内部为封闭 Shadow DOM，样式用 `adoptedStyleSheets`，文本只用 `textContent`。
 - 位置按 `video.getBoundingClientRect()` 计算，用 `ResizeObserver`、`scroll`、`fullscreenchange` 更新；`pointer-events: none`。
 - `fullscreenchange` 时执行 `hidePopover()` 再 `showPopover()`，让字幕回到浏览器顶层的最上方。
-- 若阶段 0 证明 Popover 盖不住全屏内容：元素全屏时把字幕移入 `document.fullscreenElement`；`<video>` 自身全屏时改用 `TextTrack` + `VTTCue`。
+- 阶段 0 已确认两种全屏都能盖住，不需要其他显示方式。
 - 用 `requestVideoFrameCallback` 刷新，暂停与拖动时由事件触发。查找当前字幕用二分法。
 - 刷新失败不影响播放；关闭字幕时移除全部节点与监听。
 
@@ -323,13 +325,15 @@ ffmpeg -hide_banner -nostats -loglevel info -copyts
 
 - 用户指定语言时直接使用。
 - 自动检测时，每段先使用 `-l auto`。现有 `detect_lang` 能从文字判断中日韩；连续两段一致后锁定。拉丁字母语言无法由它区分，继续用 `auto`。
-- 是否改用 `crispasr --lid-backend`，由阶段 0 决定。
+- 不使用 `crispasr --lid-backend`：阶段 0 中它没有改变输出。
+- 静音或纯音乐时 `crispasr` 返回一个空文字的 segment，按「没有人声」处理，不算失败。
 - 识别出的语言与目标语言相同时不翻译。
 
 ### 6.5 翻译
 
 - 先把同一句的多条字幕合并，再翻译，然后按原字幕的时间分配译文。
-- 用 Hy-MT3 官方的「背景信息」提示格式带上前两句原文，只翻译当前句。是否优于现有单句提示，用固定样本比较后决定。
+- 用 Hy-MT3 官方的「背景信息」提示格式带上前两句原文，只翻译当前句。阶段 0 的固定样本中它能消除歧义，且不增加耗时。
+- 译文含换行、与上一句译文相同或多出标签时，改用单句提示重译一次。
 - 单句失败时重试一次；仍失败则只显示原文。
 
 ### 6.6 直链
@@ -365,7 +369,7 @@ host 在内存中保存当前会话的字幕，用现有 `subtitle::render` 生�
 | `recognize.rs` | 从 `recognize_prepared` 抽出 `recognize_wav(wav, model, lang, cancel, report)`。网页字幕直接调用它，不写 `data_dir()/cache` |
 | `translate.rs` | `TranslatorSession` 增加带上下文的翻译方法；原方法不变 |
 | `lib.rs` | 抽出会话复用判断（现 `run_with_session` 内），供两处共用；公开 `detect_lang` |
-| `subtitle.rs` | 不改。首版不解析外部 VTT/SRT，平台字幕以结构化数据传入 |
+| `subtitle.rs` | 只修复韩语词间空格丢失，本地文件字幕同样受益。首版不解析外部 VTT/SRT，平台字幕以结构化数据传入 |
 
 nano 模型：
 
