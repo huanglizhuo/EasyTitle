@@ -1,0 +1,440 @@
+# EasyTitle 网页字幕 技术规格（Tech Spec）
+
+- **版本**：v1.1
+- **日期**：2026-12-25
+- **配套文档**：[PRD](./product-spec-web-subtitles.md)、[分阶段实现计划](./implementation-plan-web-subtitles.md)
+- **代码基线**：`main`（`tr-core`、`tr-desktop`；GPUI `=0.3.0`；CrispASR v0.8.60；FFmpeg 9.1；llama.cpp b13683）
+
+文中标为「**待验证**」的内容还没有实测依据，由计划的阶段 0 给出结论。
+
+---
+
+## 1. 原则
+
+1. **浏览器已经拿到的声音直接用**。不解析网站，不模拟登录，不重新下载播放器已有的内容。
+2. **以视频时间为唯一时间基准**。每段声音、每条字幕都带绝对视频时间，因此暂停、倍速、拖动不影响已有结果。
+3. **字幕显示在页面内完成**。本机程序只提供字幕数据，不决定此刻显示哪一句。
+4. **不增加网络入口**。扩展与本机程序走 Native Messaging，不监听新端口。
+5. **不破坏现有流程**。`Job`、`run`、`run_with_session` 和 `tr-sub` 的行为保持不变。
+6. **尽量不加依赖**。扩展使用原生 JavaScript，不需要构建步骤；Rust 侧复用现有依赖与 `std::thread` + `mpsc` 模式。
+
+## 2. 实测依据
+
+测试机为 M5 Pro、48GB 内存。**以下数据不能代表 16GB 机型。**
+
+### 2.1 识别与翻译
+
+`crispasr --backend cohere_v2`，每段重新启动进程，模型文件已在系统缓存中：
+
+| 音频长度 | nano Q8 | 2B Q8 |
+|---|---:|---:|
+| 5 秒 | 0.20–0.28s | 0.51s（首次 1.30s） |
+| 15 秒 | 0.26–0.28s | 0.60–0.61s |
+| 30 秒 | 0.37–0.38s | 0.76–0.78s |
+| 内存峰值 | 0.74–0.86GB | 2.57–2.69GB |
+
+- `llama-server` + Hy-MT3 Q8：热启动后单句 0.15–0.17s；物理占用 646MB，不含映射的 1.9GB 模型文件，后者由系统按需换入换出。冷启动约 1.2s。
+- `-l auto` 能识别，但结果中的 `language` 仍是 `auto`，不会告诉我们检测到的语言。
+- 一段音频通常只返回一个 segment，断句依靠词级时间戳与现有 `subtitle::parse_asr`。
+- 模型作者的测试表明，对 Transcribe 2 预先做 VAD 会降低准确率。**不传 `--vad`，不剔除静音**，静音只用来选切点。
+
+### 2.2 声音获取
+
+| 测试 | 结果 |
+|---|---|
+| YouTube 点播，截取 `appendBuffer` | 开播 0.6 秒时已缓冲 0–20 秒；跳到 400 秒后，缓冲为 395–429 秒；截取的声音识别正确。广告也会被截到，播放器会多次重建缓冲对象 |
+| hls.js 演示站 | 播放到 17.8 秒时已缓冲到 79.9 秒；`timestampOffset` 出现 -10，换算时必须计入 |
+| 单个 FFmpeg 进程从管道读取分片 | 任意字节边界切分均可；分片 MP4 与 WebM 中途开始、向前跳、向后跳、重复初始化段都能得到正确的绝对时间，输出样本数与时间记录完全一致 |
+| FFmpeg 直接读取直链 | `-ss` 定位、Referer 正常 |
+| FFmpeg 通过 `-headers` 传 Cookie | 会把 Cookie 原样发给重定向后的其他主机。**因此不传 Cookie** |
+| 严格 CSP + Trusted Types 页面 | `popover` + 封闭 Shadow DOM + `adoptedStyleSheets` 正常显示 |
+
+**待验证**：B站、直播、播放器在 Worker 中运行、Popover 能否盖住 `<video>` 自身全屏（自动化浏览器拒绝进入全屏，未得到结果）、16GB 机型延迟。
+
+---
+
+## 3. 架构
+
+```text
+网页（每个 frame）
+  hook.js（MAIN）         截取 appendBuffer，保留最近的声音数据
+     │ postMessage
+  content.js（ISOLATED）  找视频、取时间、显示字幕、读取平台字幕
+     │ runtime Port
+扩展
+  background.js（SW）     会话管理、转发消息
+  offscreen.js            只在标签页声音模式使用
+  popup                   开关、设置、模型下载、导出
+     │ Native Messaging（stdin/stdout）
+EasyTitle.app/Contents/MacOS/easytitle-host
+  解码 → 视频时间轴 PCM → 切段 → 识别 → 翻译 → 字幕
+     ├─ ffmpeg（会话期间常驻，从管道读取）
+     ├─ crispasr（每段一个进程）
+     └─ llama-server（复用 TranslatorSession）
+```
+
+### 3.1 处理流水线放在 `easytitle-host` 中
+
+`easytitle-host` 由浏览器启动，直接完成全部处理，不转发给桌面 App。这样不需要 App 常驻、App 唤醒、第二层进程通信，也不需要改动 App 的退出逻辑。
+
+代价及处理：
+
+| 代价 | 处理 |
+|---|---|
+| Chrome 与 Edge 各启动一个 host | 用 `std::fs::File::try_lock` 锁定 `data_dir()/web-host.lock`，第二个返回 `BUSY` |
+| App 正在跑文件队列时会多一份引擎 | 首版接受；16GB 机型的影响在阶段 6 测量 |
+| 浏览器关闭时 host 随之退出 | 正是期望行为 |
+
+### 3.2 生命周期
+
+- 扩展在用户点「开启字幕」或打开面板时调用 `connectNative`。连接存在期间，service worker 不会因空闲被关闭。
+- 没有会话 5 分钟后，host 自行退出，`llama-server` 一并退出。
+- stdin 读到 EOF 时，host 立即取消任务、终止并回收全部子进程。
+- host 被强制结束时，`llama-server` 可能残留。host 在 `data_dir()/web-host.pid` 记录子进程 PID 与可执行文件路径，下次启动时核对路径一致后清理。
+
+### 3.3 目录
+
+```text
+crates/
+  core/                 现有库，小幅增加接口（§7）
+  web-host/             新增，二进制名 easytitle-host
+    src/main.rs         消息收发、会话、生命周期
+    src/protocol.rs     消息类型
+    src/audio.rs        FFmpeg 管道与 PCM 时间轴
+    src/chunk.rs        切段（纯逻辑）
+    src/pipeline.rs     识别与翻译调度
+    src/direct.rs       直链模式与地址检查
+  app/                  模型选择、浏览器支持的启用与移除
+extension/              可直接「加载已解压」，无构建步骤
+  manifest.json
+  hook.js  content.js  overlay.js  cues.js
+  background.js  offscreen.html  offscreen.js  pcm-worklet.js
+  popup.html  popup.js  popup.css
+  sites/youtube.js  sites/bilibili.js
+  test/*.test.mjs       用 node --test 运行，不打进发布包
+```
+
+---
+
+## 4. 扩展
+
+### 4.1 Manifest
+
+```json
+{
+  "manifest_version": 3,
+  "name": "EasyTitle 网页字幕",
+  "version": "0.2.0",
+  "minimum_chrome_version": "116",
+  "key": "<固定公钥>",
+  "permissions": ["nativeMessaging", "storage", "activeTab", "scripting", "tabCapture", "offscreen"],
+  "host_permissions": ["http://*/*", "https://*/*"],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_popup": "popup.html" },
+  "content_scripts": [
+    { "matches": ["http://*/*", "https://*/*"], "js": ["hook.js"],
+      "run_at": "document_start", "all_frames": true, "world": "MAIN" },
+    { "matches": ["http://*/*", "https://*/*"], "js": ["cues.js", "overlay.js", "content.js"],
+      "run_at": "document_start", "all_frames": true }
+  ]
+}
+```
+
+- `key` 让「加载已解压」的扩展在每台电脑上得到相同 ID，host manifest 的 `allowed_origins` 才能写死。仓库只存公钥；生成时的私钥不提交。
+- 不申请 `cookies`、`webRequest`、`declarativeNetRequest`。
+- Chrome 116 是 service worker 取得标签页音频流并交给 offscreen document 的最低版本。
+
+### 4.2 `hook.js`：截取播放器声音
+
+包装以下方法，全部先记录、再调用原方法，任何内部异常都不能影响播放：
+
+| 方法 | 记录 |
+|---|---|
+| `URL.createObjectURL` | `MediaSource` 与 blob 地址的对应关系 |
+| `MediaSource.addSourceBuffer` | MIME 与所属 `MediaSource` |
+| `SourceBuffer.changeType` | 新 MIME，视为新的数据流 |
+| `SourceBuffer.appendBuffer` | 数据副本、当时的 `timestampOffset` |
+
+规则：
+
+- 有独立音频缓冲时只取音频；只有音视频合并的缓冲时才取它。
+- 每个缓冲保留初始化段和最近 16MB 数据，供用户中途开启时回放。未开启字幕时，数据不离开 MAIN world。
+- 淘汰旧数据时必须从完整分片的边界开始保留。对被任意切分的 append，如何找到边界属于**待验证**项；找不到时，从开启时刻的下一个完整分片开始。
+- `mode === "sequence"` 或 `srcObject` 为 `MediaSourceHandle`（播放器在 Worker 中运行）时，不截取，转标签页声音。
+- `encrypted` 事件或 `video.mediaKeys` 非空时，报告 `DRM` 并停止截取。
+
+MAIN world 与页面共享环境，页面可以伪造这些消息。下游一律把数据当作不可信媒体处理（§9）。
+
+### 4.3 `content.js`：视频与时间
+
+- 选择可见面积最大且正在播放的 `<video>`。查找封闭 Shadow DOM 使用 `chrome.dom.openOrClosedShadowRoot()`，不改写 `attachShadow`。
+- 用 `video.currentSrc` 与 `hook.js` 上报的 blob 地址匹配，只发送当前视频的数据。这同时排除广告与预加载视频使用的其他 `MediaSource`。
+- 直接读取 `video.currentTime`，不做时钟推算。
+- `play`、`pause`、`seeking`、`ratechange` 时立即上报播放状态，播放中每秒上报一次，用于安排识别先后。
+- `currentSrc` 变化、`emptied` 或页面内跳转时，结束旧会话。若用户开启过字幕，对同一标签页的新视频自动开始新会话。
+- 多个 frame 都有视频时，由 `background.js` 选择可见面积最大、正在播放的一个。
+
+### 4.4 数据转发
+
+- `postMessage` 用 Transferable 传 `ArrayBuffer` 副本；经扩展消息和 Native Messaging 时使用 base64。128kbps 音频编码后约为每秒 21KB。
+- 单条数据不超过 1MB，超出则切开。Native Messaging 限制为：发往 host 的单条消息 64MiB，host 发出的单条消息 1MB。
+- 使用序号；host 发现缺号时丢弃该数据流并要求从初始化段重发。
+
+### 4.5 平台字幕
+
+按顺序尝试：
+
+1. `<video>` 的 `textTracks` 中 `subtitles` / `captions` 轨。把 `mode` 设为 `hidden` 后读取 `cues`，结束时恢复。
+2. YouTube、B站适配：从页面自己发起的字幕请求响应中读取，不自行构造接口请求。两者各为一个小文件，失效时自动进入下一来源。
+
+具体可行性**待验证**。读到的字幕以 `cues` 消息发给 host，仅做翻译。
+
+### 4.6 标签页声音
+
+1. 用户在面板点击后，`background.js` 调用 `chrome.tabCapture.getMediaStreamId`。
+2. `offscreen.js` 取得音频流，**同时接回扬声器**，否则标签页会静音。
+3. `AudioWorklet` 转为 16kHz 单声道 s16le，每 0.5 秒发送一次。
+4. `content.js` 提供每批声音对应的视频时间。倍速、暂停、拖动后重新对齐；直播使用 `video.currentTime`。
+5. 播放速度不是 1 倍时，捕获到的声音也是变速的，识别质量可能下降，面板给出提示。
+
+字幕产出时声音已经播完，因此字幕**到达后立即显示**，停留时间取原时长与最短可读时间中的较大值。回看已处理位置时按正常时间显示。
+
+### 4.7 字幕显示
+
+- 一个 `div[popover=manual]` 挂在 `document.documentElement`，内部为封闭 Shadow DOM，样式用 `adoptedStyleSheets`，文本只用 `textContent`。
+- 位置按 `video.getBoundingClientRect()` 计算，用 `ResizeObserver`、`scroll`、`fullscreenchange` 更新；`pointer-events: none`。
+- `fullscreenchange` 时执行 `hidePopover()` 再 `showPopover()`，让字幕回到浏览器顶层的最上方。
+- 若阶段 0 证明 Popover 盖不住全屏内容：元素全屏时把字幕移入 `document.fullscreenElement`；`<video>` 自身全屏时改用 `TextTrack` + `VTTCue`。
+- 用 `requestVideoFrameCallback` 刷新，暂停与拖动时由事件触发。查找当前字幕用二分法。
+- 刷新失败不影响播放；关闭字幕时移除全部节点与监听。
+
+---
+
+## 5. 通信协议
+
+### 5.1 Native Messaging
+
+host 名为 `com.easytitle.host`。App 在用户点「启用」时写入 manifest：
+
+| 浏览器 | 位置（`~/Library/Application Support/` 之下） |
+|---|---|
+| Chrome | `Google/Chrome/NativeMessagingHosts/com.easytitle.host.json` |
+| Edge | `Microsoft Edge/NativeMessagingHosts/com.easytitle.host.json` |
+
+```json
+{
+  "name": "com.easytitle.host",
+  "description": "EasyTitle web subtitles",
+  "path": "/Applications/EasyTitle.app/Contents/MacOS/easytitle-host",
+  "type": "stdio",
+  "allowed_origins": ["chrome-extension://<固定 ID>/"]
+}
+```
+
+- `path` 必须是绝对路径。App 每次启动时，若 manifest 已启用且路径不符，则更新。
+- 带隔离标记的 App 若直接从下载目录运行，macOS 可能把它放到随机的临时路径。App 发现自身路径包含 `/AppTranslocation/` 时拒绝启用，并提示先移到「应用程序」。
+- host 的 stdout 只能输出协议数据，日志一律写 stderr。
+
+### 5.2 扩展 → host
+
+| `type` | 字段 | 说明 |
+|---|---|---|
+| `hello` | `protocol`, `extVersion` | 第一条消息 |
+| `models` | `action`: `status`/`download`/`cancel`，`asr`, `needMt` | 模型状态与下载 |
+| `start` | `session`, `input`: `media`/`pcm`/`url`/`cues`，`source`, `target`, `mode`, `asr`: `2b`/`nano`，`durationMs?` | 开始会话，自动结束旧会话 |
+| `media` | `session`, `stream`, `seq`, `offsetMs`, `init`, `data` | MSE 数据 |
+| `pcm` | `session`, `seq`, `mediaMs`, `data` | 标签页声音 |
+| `url` | `session`, `url`, `referer` | 直链 |
+| `cues` | `session`, `lang`, `cues[]` | 平台字幕 |
+| `playback` | `session`, `mediaMs`, `rate`, `paused` | 播放状态 |
+| `configure` | `session`, 变更的语言、模式或模型 | 从下一段起生效 |
+| `export` | `session`, `format`, `mode` | 导出 |
+| `stop` | `session` | 结束 |
+
+### 5.3 host → 扩展
+
+| `type` | 字段 | 说明 |
+|---|---|---|
+| `hello` | `protocol`, `hostVersion` | `protocol` 不同则要求更新 |
+| `models` | 每个模型的 `state`, `done`, `total` | 含下载进度 |
+| `status` | `session`, `phase`, `processed`: `[[from,to]…]`, `behind` | 状态变化时发送，至多每秒一次 |
+| `cues` | `session`, `from`, `to`, `cues[]` | **整体替换**该时间范围内的字幕 |
+| `resend` | `session`, `stream` | 要求从初始化段重发 |
+| `exported` | `session`, `part`, `last`, `text`, `processed`, `skipped` | 单条不超过 1MB |
+| `error` | `code`, `session?`, `retryable`, `detail` | `detail` 不含网址与字幕文本 |
+
+- 字幕格式：`{startMs, endMs, text, translation?}`。
+- 同一范围先发原文，译文完成后再次发送该范围。整体替换使重复或重试都安全。
+- 拖动进度条不作废结果，因为每条字幕都是绝对时间；只有切换视频才换 `session`。旧 `session` 的消息直接丢弃。
+
+错误码：`VERSION`、`BUSY`、`MODEL_MISSING`、`MODEL_DOWNLOAD`、`DRM`、`UNSUPPORTED_MEDIA`、`URL_BLOCKED`、`DISK_FULL`、`ENGINE_FAILED`。
+
+---
+
+## 6. host 处理流水线
+
+### 6.1 解码与时间轴
+
+每个数据流一个 FFmpeg 进程：
+
+```text
+ffmpeg -hide_banner -nostats -loglevel info -copyts
+  -probesize 32768 -analyzeduration 0 -fflags nobuffer
+  -protocol_whitelist pipe -format_whitelist mov,matroska -i pipe:0
+  -map 0:a:0 -vn -af aresample=16000,ashowinfo -ac 1
+  -f s16le -flush_packets 1 pipe:1
+```
+
+- stdout 是连续 PCM；stderr 中 `ashowinfo` 的 `pts_time` 与 `nb_samples` 按顺序给出每批样本的时间。两者对应，得到「视频时间 → PCM」。
+- 视频时间 = `pts_time` + 该数据的 `timestampOffset`。
+- `timestampOffset` 或编码变化时，用保存的初始化段重启 FFmpeg。拖动进度条不需要重启。
+- 不使用现有 `ffmpeg_args` 中的 `first_pts=0`，它会丢掉绝对时间。不使用 `ffprobe`，安装包中没有它。
+- 已处理或已在队列中的时间范围直接跳过，避免播放器切换音质时重复识别。
+- PCM 约每秒 32KB，识别后即释放。未识别数据超过 30 分钟时，丢弃离播放位置最远的部分。
+
+这组参数已用截取到的 YouTube（WebM）与 hls.js 演示站（分片 MP4）数据跑通。后者首帧为 10.02 秒，加上 -10 的 `timestampOffset` 后归零。HLS 清单作为输入时被拒绝。
+
+### 6.2 切段
+
+`chunk.rs` 为纯函数，输入 PCM 能量、可用范围和播放位置，输出下一段：
+
+| 情况 | 目标长度 |
+|---|---|
+| 会话第一段，或跳到新位置 | 5–8 秒 |
+| 正常提前处理 | 15 秒，允许 8–25 秒 |
+| 标签页声音 | 句间停顿处切开，最长 8 秒 |
+
+- 在允许范围内选能量最低的位置作为切点；没有明显停顿则在最大长度处切开。
+- 若本段最后一条字幕不是完整句子，且后面还有连续声音，就暂不发布，从这句开头并入下一段。合并后最长 30 秒，超出则直接发布。
+- 播放位置已接近时，未完句也要发布，之后由范围替换修正。
+- 数值是初始值，根据阶段 0 与阶段 6 的测量调整。
+
+### 6.3 调度
+
+- 识别并发固定为 1。每次选离播放位置最近、尚未处理的声音，先向后找，再补前面。
+- 拖动后，若正在识别的段落与新位置无关且新位置已有数据，取消当前任务。
+- 识别线程与翻译线程分开，识别不等待翻译。翻译也优先处理靠近播放位置的句子。
+- `behind` 判定：即将播放的 3 秒没有就绪，并持续 10 秒。
+- 某段引擎失败时重试一次，仍失败则跳过并记录为未处理范围，不中断会话。连续失败 3 段则结束会话。
+
+### 6.4 语言
+
+- 用户指定语言时直接使用。
+- 自动检测时，每段先使用 `-l auto`。现有 `detect_lang` 能从文字判断中日韩；连续两段一致后锁定。拉丁字母语言无法由它区分，继续用 `auto`。
+- 是否改用 `crispasr --lid-backend`，由阶段 0 决定。
+- 识别出的语言与目标语言相同时不翻译。
+
+### 6.5 翻译
+
+- 先把同一句的多条字幕合并，再翻译，然后按原字幕的时间分配译文。
+- 用 Hy-MT3 官方的「背景信息」提示格式带上前两句原文，只翻译当前句。是否优于现有单句提示，用固定样本比较后决定。
+- 单句失败时重试一次；仍失败则只显示原文。
+
+### 6.6 直链
+
+仅处理 `video.currentSrc` 为 `http(s)` 的单个媒体文件。HLS 与 DASH 清单不走这条路。
+
+- 从播放位置开始，用 `-ss` 读取，领先播放位置 60 秒时暂停读取。
+- 地址检查：只允许 `http`、`https`；拒绝解析到回环、私有、链路本地及其他非公网地址的主机。
+- 重定向由 host 用 `ureq` 逐跳解析并检查，最多 5 跳；FFmpeg 使用 `-max_redirects 0`。
+- FFmpeg 使用 `-protocol_whitelist http,https,tcp,tls` 与媒体容器白名单，不含 `file`、`hls`。
+- 只带 `Referer`，拒绝含 CR/LF 的值。**不带 Cookie**。
+- 任何失败都转标签页声音。
+
+检查与实际连接之间，DNS 结果仍可能变化。影响限于对内网地址发起一次媒体读取，结果只会成为该页面上的字幕，首版接受此残余风险。
+
+### 6.7 导出
+
+host 在内存中保存当前会话的字幕，用现有 `subtitle::render` 生成文本，面板用 Blob 下载。
+
+- 只包含已处理字幕。`译文`和`双语`模式下，若有字幕还没译完，先补译，补译失败的计入 `skipped`。
+- 文件名：`<标题> [00.00-12.34].srt`；范围不连续时用 `[部分]`，面板列出具体范围。
+- 标签页声音模式下，字幕时间仍是视频时间。直播以会话开始为 0。
+
+---
+
+## 7. `tr-core` 改动
+
+全部为新增接口或内部抽取，不改 `Job`。
+
+| 文件 | 改动 |
+|---|---|
+| `models.rs` | 新增 `ASR_NANO_MODEL: ModelSpec`；新增 `pub enum AsrChoice { Cohere2B, CohereNano }`；新增 `ensure_asr(choice, …)`、`ensure_mt(…)` 与按选择查询状态的函数，内部复用 `ensure_one_cached` |
+| `recognize.rs` | 从 `recognize_prepared` 抽出 `recognize_wav(wav, model, lang, cancel, report)`。网页字幕直接调用它，不写 `data_dir()/cache` |
+| `translate.rs` | `TranslatorSession` 增加带上下文的翻译方法；原方法不变 |
+| `lib.rs` | 抽出会话复用判断（现 `run_with_session` 内），供两处共用；公开 `detect_lang` |
+| `subtitle.rs` | 不改。首版不解析外部 VTT/SRT，平台字幕以结构化数据传入 |
+
+nano 模型：
+
+| 字段 | 值 |
+|---|---|
+| repo | `cstr/cohere-transcribe-2.0-nano-GGUF` |
+| revision | `e6ea048e799a67d0d41085ccb48d72f34a6aaecb` |
+| file | `cohere-transcribe-2-nano-q8_0.gguf` |
+| bytes | `504498240` |
+| sha256 | `190d17c4cc5eb57cea55d4b8dae41ec1c033c6f7e8a7bd1efcd526d0cc4e9037` |
+| 许可证 | Apache-2.0 |
+
+它与 2B 使用同一后端和相同参数。现有识别缓存的键包含模型文件，两种模型不会混用结果。
+
+App 选择 nano 时，把 `ensure_asr` 返回的路径放入 `Job.asr_model`。模型引导页的大小说明随选择变化。扩展的模型选择单独保存在 `chrome.storage.local`。
+
+---
+
+## 8. 打包与发布
+
+- `scripts/package-macos.sh` 增加编译、复制并签名 `easytitle-host` 到 `Contents/MacOS/`。`resolve_bin` 已会查找可执行文件所在目录，因此能直接找到同目录的三个引擎。
+- 新增 `scripts/package-release.sh`，生成：
+  - `EasyTitle-<版本>-macos-arm64.zip`，用 `ditto -c -k --keepParent` 保留签名；
+  - `EasyTitle-extension-<版本>.zip`，不含测试；
+  - `SHA256SUMS`。
+- App、host、扩展使用同一版本号；`protocol` 单独递增。
+- 签名仍为临时签名，未经公证。安装说明需写明 macOS 的拦截步骤，不建议用户关闭 Gatekeeper。
+- **许可证**：开源发布前必须在根目录加入 `LICENSE`，由仓库所有者选择。安装包附带 GPLv3 的 FFmpeg，作为独立程序调用，其许可证文本与源码获取方式必须随包提供。扩展代码自行编写，不复制 cat-catch 等 GPL 项目的代码。
+
+---
+
+## 9. 安全
+
+| 风险 | 措施 |
+|---|---|
+| 其他扩展或网页调用 host | 浏览器只允许 `allowed_origins` 中的扩展连接；网页无法直接使用 Native Messaging |
+| 网页伪造声音数据 | FFmpeg 只允许 `pipe` 协议和两种容器；限制单条大小、总量与会话时长；解析失败只结束该数据流 |
+| 网页伪造开启请求 | 只有扩展面板能开始会话，内容脚本不能 |
+| 借直链访问内网或本地文件 | §6.6 |
+| Cookie 泄露 | 扩展不申请权限，协议中没有 Cookie 字段 |
+| 字幕文本注入页面 | 只用 `textContent` |
+| 命令参数注入 | 使用参数数组；语言、模型只接受枚举值 |
+| 日志泄露观看记录 | 日志不写完整网址、标题、字幕文本 |
+| 磁盘残留 | 临时文件放在 `tempfile` 目录，随会话删除 |
+| 发布包被替换 | Release 提供 SHA-256。没有公证时，用户只能依靠 GitHub 账号与校验值，这是已接受的限制 |
+
+---
+
+## 10. 测试
+
+| 层次 | 内容 |
+|---|---|
+| Rust 单元 | 消息编解码与长度上限；时间轴拼接、跳变、重复范围；切段边界；调度顺序；地址检查与逐跳重定向；导出范围 |
+| Rust 集成 | 用录制的 `appendBuffer` 数据驱动 `easytitle-host`，检查字幕时间；EOF、取消与强制结束后没有残留进程 |
+| 扩展单元（`node --test`） | 字幕范围替换与二分查找；分片保留与淘汰；视频选择 |
+| 扩展端到端 | 本地测试页：MSE、直链、跨域 iframe、全屏、严格 CSP、DRM 事件 |
+| 真实站点 | 计划附录 A，手工执行并记录日期，因为网站会变化 |
+| 回归 | `cargo test --locked --workspace`、`scripts/smoke-macos.sh`（需本机安装 `ffprobe`） |
+
+测试用的站点录制数据不提交到仓库；仓库内只放自行生成的媒体。
+
+---
+
+## 11. 风险
+
+| 风险 | 影响 | 应对 |
+|---|---|---|
+| 主要网站无法截取 MSE 声音 | 失去提前量 | 转标签页声音；若多数网站如此，按计划阶段 0 的结论调整产品承诺 |
+| 播放器提前缓冲很短 | 字幕晚到 | 缩短首段；提示 nano；转跟播模式 |
+| 16GB 机器上模型被反复换出 | 每段启动变慢 | 测试 `crispasr --server` 常驻；或把 nano 设为低内存时的推荐项 |
+| 网站更新导致平台字幕适配失效 | 少一种快速来源 | 自动进入下一来源 |
+| 包装播放器方法影响播放 | 用户无法正常看视频 | 内部异常全部捕获；保留按网站停用的开关 |
+| 用户安装步骤多 | 首次使用流失 | 安装状态检查、图文说明；后续考虑公证 |
+| 两方版本不一致 | 无法连接 | `hello` 检查协议版本并指明更新哪一方 |
