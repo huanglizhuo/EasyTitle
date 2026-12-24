@@ -62,6 +62,67 @@ pub fn parse_asr(json: &str) -> Result<Vec<Cue>> {
     Ok(finalize(cues))
 }
 
+/// In Chinese and Japanese audio crispasr splits Latin words into pieces
+/// ("Fr", "ame") while the segment text has them whole. Merge pieces that the
+/// text does not separate, before [`parse_asr`]. A segment whose words do not
+/// line up with its text is left as it is.
+pub(crate) fn merge_word_pieces(json: &str) -> String {
+    let Ok(mut root) = serde_json::from_str::<Value>(json.trim_start_matches('\u{feff}')) else {
+        return json.to_owned();
+    };
+    if let Some(segments) = root["transcription"].as_array_mut() {
+        for segment in segments {
+            let Some(text) = segment["text"].as_str().map(str::to_owned) else {
+                continue;
+            };
+            if let Some(words) = segment.get_mut("words").and_then(Value::as_array_mut)
+                && let Some(merged) = merged_words(&text, words)
+            {
+                *words = merged;
+            }
+        }
+    }
+    root.to_string()
+}
+
+fn merged_words(text: &str, words: &[Value]) -> Option<Vec<Value>> {
+    let mut rest = text;
+    let mut out: Vec<Value> = Vec::with_capacity(words.len());
+    for word in words {
+        let piece = word["text"].as_str()?.trim();
+        let spaced = rest.starts_with(char::is_whitespace);
+        rest = rest.trim_start().strip_prefix(piece)?;
+        // Punctuation stays a separate entry: cue splitting looks at it.
+        let glued = !spaced
+            && out
+                .last()
+                .and_then(|w| w["text"].as_str())
+                .is_some_and(|prev| {
+                    prev.trim().chars().next_back().is_some_and(|c| {
+                        !is_tight(c) && !SENTENCE_ENDS.contains(c) && !CLAUSE_ENDS.contains(c)
+                    })
+                })
+            && piece
+                .chars()
+                .next()
+                .is_some_and(|c| !is_tight(c) && !JOIN_TIGHT_HEAD.contains(c));
+        match out.last_mut() {
+            Some(prev) if glued => {
+                prev["text"] = format!("{}{piece}", prev["text"].as_str()?.trim()).into();
+                // crispasr gives both forms of the end time.
+                if let Some(to) = word["offsets"].get("to") {
+                    prev["offsets"]["to"] = to.clone();
+                }
+                if let Some(t1) = word.get("t1") {
+                    prev["t1"] = t1.clone();
+                }
+            }
+            _ => out.push(word.clone()),
+        }
+    }
+    Some(out)
+}
+
 /// Render cues as SRT / WebVTT / TXT in the requested language mode.
 ///
 /// Bilingual output shows the original line first and the translation line
@@ -1013,6 +1074,60 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn asr(text: &str, pieces: &[&str]) -> String {
+        let words: Vec<Value> = pieces
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                serde_json::json!({"text": p, "offsets": {"from": i * 100, "to": i * 100 + 100}})
+            })
+            .collect();
+        serde_json::json!({"transcription": [{
+            "text": text, "offsets": {"from": 0, "to": pieces.len() * 100}, "words": words,
+        }]})
+        .to_string()
+    }
+
+    fn merged(text: &str, pieces: &[&str]) -> Vec<Cue> {
+        parse_asr(&merge_word_pieces(&asr(text, pieces))).unwrap()
+    }
+
+    #[test]
+    fn latin_word_pieces_are_merged_where_the_text_has_no_space() {
+        assert_eq!(
+            merged("I'm from Frame.", &["I'", "m", "from", "Fr", "ame", "."]),
+            [cue(0, 600, "I'm from Frame.", None)]
+        );
+        // Chinese characters stay separate units; only the Latin word joins.
+        let text = "还有阿斯卡伦Logos不再说";
+        let pieces = [
+            "还", "有", "阿", "斯", "卡", "伦", "L", "og", "os", "不", "再", "说",
+        ];
+        assert_eq!(merged(text, &pieces)[0].text, text);
+        let json = merge_word_pieces(&asr(text, &pieces));
+        let root: Value = serde_json::from_str(&json).unwrap();
+        let words = root["transcription"][0]["words"].as_array().unwrap();
+        assert_eq!(words.len(), 10);
+        assert_eq!(words[6]["text"], "Logos");
+        assert_eq!(
+            words[6]["offsets"],
+            serde_json::json!({"from": 600, "to": 900})
+        );
+    }
+
+    #[test]
+    fn words_stay_apart_when_spaced_or_not_matching_the_text() {
+        assert_eq!(
+            merged("살인의 추억을", &["살인의", "추억을"])[0].text,
+            "살인의 추억을"
+        );
+        let json = asr("Frame.", &["Fr", "om", "."]);
+        assert_eq!(
+            serde_json::from_str::<Value>(&merge_word_pieces(&json)).unwrap(),
+            serde_json::from_str::<Value>(&json).unwrap()
+        );
     }
 
     #[test]

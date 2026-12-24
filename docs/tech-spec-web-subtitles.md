@@ -289,7 +289,7 @@ ffmpeg -hide_banner -nostats -loglevel info -copyts
   -f s16le -flush_packets 1 pipe:1
 ```
 
-- stdout 是连续 PCM；stderr 中 `ashowinfo` 的 `pts_time` 与 `nb_samples` 按顺序给出每批样本的时间。两者对应，得到「视频时间 → PCM」。
+- stdout 是连续 PCM；stderr 中 `ashowinfo` 的 `pts`（整数，比 `pts_time` 精确）与 `nb_samples` 按顺序给出每批样本的时间。两者对应，得到「视频时间 → PCM」。
 - 视频时间 = `pts_time` + 该数据的 `timestampOffset`。
 - `timestampOffset` 或编码变化时，用保存的初始化段重启 FFmpeg。拖动进度条不需要重启。
 - 不使用现有 `ffmpeg_args` 中的 `first_pts=0`，它会丢掉绝对时间。不使用 `ffprobe`，安装包中没有它。
@@ -311,6 +311,9 @@ ffmpeg -hide_banner -nostats -loglevel info -copyts
 - 在允许范围内选能量最低的位置作为切点；没有明显停顿则在最大长度处切开。
 - 若本段最后一条字幕不是完整句子，且后面还有连续声音，就暂不发布，从这句开头并入下一段。合并后最长 30 秒，超出则直接发布。
 - 播放位置已接近时，未完句也要发布，之后由范围替换修正。
+- 本段在一个词的中间结束时，识别器会漏掉这个词，下一段又从半个词开始（实测「Bicycles」变成「Vehicles」）。所以本段结尾有声音时，把最后 1.5 秒内停顿之后的部分留给下一段；没有停顿则无法避免。
+- 停顿之后的首词，识别器偶尔把起点标到停顿里（实测早 2 秒）。字幕起点落在静音上时，移到真正出声的位置。
+- 中文、日文声音中的拉丁单词会被识别器拆成几块，按该段完整文字重新合并。
 - 数值是初始值，根据阶段 0 与阶段 6 的测量调整。
 
 ### 6.3 调度

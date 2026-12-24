@@ -294,7 +294,7 @@ fn output_base(job: &Job, cues: &[Cue]) -> String {
 }
 
 // 未显式指定源语言时, 依据文本粗略推断语言标记 (仅用于命名).
-fn detect_lang(cues: &[Cue]) -> &'static str {
+pub fn detect_lang(cues: &[Cue]) -> &'static str {
     let (mut kana, mut hangul, mut han) = (0u32, 0u32, 0u32);
     for cue in cues {
         for ch in cue.text.chars() {

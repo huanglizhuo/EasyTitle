@@ -39,7 +39,6 @@ fn save(dir: &Path, entries: &[(u32, PathBuf)]) -> io::Result<()> {
 }
 
 /// `exe` must be the exact path the child was spawned with.
-#[cfg_attr(not(test), allow(dead_code))] // first caller arrives with the engines in phase 2
 pub fn record(dir: &Path, pid: u32, exe: &Path) -> io::Result<()> {
     let _guard = PID_FILE.lock().unwrap_or_else(|e| e.into_inner());
     let mut all = entries(dir);
@@ -48,7 +47,6 @@ pub fn record(dir: &Path, pid: u32, exe: &Path) -> io::Result<()> {
 }
 
 /// Call after the child has been reaped.
-#[cfg_attr(not(test), allow(dead_code))] // phase 2
 pub fn forget(dir: &Path, pid: u32) -> io::Result<()> {
     let _guard = PID_FILE.lock().unwrap_or_else(|e| e.into_inner());
     let mut all = entries(dir);

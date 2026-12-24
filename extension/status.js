@@ -48,7 +48,7 @@ export function view(status) {
     case "connected":
       return {
         title: "已连接",
-        hint: `EasyTitle ${status.hostVersion ?? ""} 已就绪。网页字幕功能将在后续版本提供。`,
+        hint: `EasyTitle ${status.hostVersion ?? ""} 已就绪。声音和字幕只在本机处理。`,
       };
     case "missing": {
       const [title, hint] = MISSING[status.reason];
@@ -79,4 +79,30 @@ export function view(status) {
         ? { title: "已断开连接", hint: "EasyTitle 空闲一段时间后会自动退出。需要时点「重试」即可重新连接。", retry: true }
         : { title: "未能连接 EasyTitle", hint: "本机程序启动后退出了。请打开一次 EasyTitle，再点「重试」。", retry: true };
   }
+}
+
+const SUBTITLES = {
+  searching: "正在查找视频…",
+  novideo: "请先播放视频",
+  reload: "刷新页面后可生成字幕（该页面在安装扩展前已打开，或浏览器不允许扩展访问）",
+  waiting: "正在等待声音…",
+  listening: "正在识别…",
+  idle: "字幕已准备好",
+  drm: "该视频受版权保护，无法生成字幕",
+  unsupported: "当前视频暂不支持生成字幕",
+  model: "需要下载模型：请打开 EasyTitle 准备模型，再开启字幕",
+  engine: "字幕已中断，请重新开启",
+  host: "字幕已中断，请重新开启",
+  moved: "已在另一个标签页开启字幕",
+};
+
+const clock = (ms) => `${String(Math.floor(ms / 60000)).padStart(2, "0")}:${String(Math.floor(ms / 1000) % 60).padStart(2, "0")}`;
+
+export function subtitleView({ active, notes } = {}, tabId) {
+  const on = active?.tabId === tabId;
+  const phase = on ? active.phase : notes?.[tabId];
+  let text = SUBTITLES[phase] ?? "";
+  const end = on && active.processed?.at(-1)?.[1];
+  if (end && (phase === "listening" || phase === "idle")) text += ` · 已准备到 ${clock(end)}`;
+  return { on, button: on ? "关闭字幕" : "开启字幕", text };
 }

@@ -130,32 +130,7 @@ pub fn recognize_prepared(
         } => (tmp, wav, cache_dir, cache_key),
     };
 
-    check_cancel(cancel)?;
-    let prefix = tmp.path().join("asr");
-    report("语音识别中", ASR_PROGRESS_START);
-    run_logged(
-        &crate::resolve_bin("crispasr"),
-        asr_args(model, &job.source, &wav, &prefix),
-        tmp.path(),
-        "crispasr",
-        "语音识别",
-        cancel,
-        Some(ProgressSpec::recognition(wav_duration_secs(&wav))),
-        report,
-    )?;
-
-    // Read the produced JSON and cache it before anything else can fail, so a
-    // job cancelled at the last moment keeps its expensive result for the next
-    // run (cache writes are best-effort and never fail the job).
-    let json_path = find_output(tmp.path(), &prefix).ok_or_else(|| {
-        anyhow!(
-            "crispasr 未生成识别结果文件（前缀 {}），目录内容: [{}]",
-            prefix.display(),
-            list_dir(tmp.path())
-        )
-    })?;
-    let json = fs::read_to_string(&json_path)
-        .with_context(|| format!("无法读取识别结果 {}", json_path.display()))?;
+    let json = run_asr(tmp.path(), &wav, model, &job.source, cancel, report)?;
     let _ = save_cache(&cache_dir, &cache_key, &json);
 
     check_cancel(cancel)?;
@@ -163,6 +138,70 @@ pub fn recognize_prepared(
     let cues = crate::subtitle::parse_asr(&json).context("解析识别结果失败")?;
     report("语音识别完成", 1.0);
     Ok(cues)
+}
+
+/// Recognize a 16 kHz mono WAV without reading or writing the cache. Audio
+/// without speech (music, silence) is an empty list, not an error.
+pub fn recognize_wav(
+    wav: &Path,
+    model: &Path,
+    lang: &str,
+    cancel: &AtomicBool,
+    report: &Report<'_>,
+) -> Result<Vec<Cue>> {
+    let tmp = tempdir().context("无法创建临时目录")?;
+    let json = run_asr(tmp.path(), wav, model, lang, cancel, report)?;
+    check_cancel(cancel)?;
+    if has_no_text(&json) {
+        return Ok(Vec::new());
+    }
+    let json = crate::subtitle::merge_word_pieces(&json);
+    crate::subtitle::parse_asr(&json).context("解析识别结果失败")
+}
+
+/// Run crispasr on `wav`, working in `dir`, and return its JSON.
+fn run_asr(
+    dir: &Path,
+    wav: &Path,
+    model: &Path,
+    lang: &str,
+    cancel: &AtomicBool,
+    report: &Report<'_>,
+) -> Result<String> {
+    check_cancel(cancel)?;
+    let prefix = dir.join("asr");
+    report("语音识别中", ASR_PROGRESS_START);
+    run_logged(
+        &crate::resolve_bin("crispasr"),
+        asr_args(model, lang, wav, &prefix),
+        dir,
+        "crispasr",
+        "语音识别",
+        cancel,
+        Some(ProgressSpec::recognition(wav_duration_secs(wav))),
+        report,
+    )?;
+
+    let json_path = find_output(dir, &prefix).ok_or_else(|| {
+        anyhow!(
+            "crispasr 未生成识别结果文件（前缀 {}），目录内容: [{}]",
+            prefix.display(),
+            list_dir(dir)
+        )
+    })?;
+    fs::read_to_string(&json_path)
+        .with_context(|| format!("无法读取识别结果 {}", json_path.display()))
+}
+
+/// crispasr reports audio without speech as segments whose text is empty.
+fn has_no_text(json: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(json).is_ok_and(|root| {
+        root["transcription"].as_array().is_some_and(|segments| {
+            segments
+                .iter()
+                .all(|s| s["text"].as_str().is_some_and(|t| t.trim().is_empty()))
+        })
+    })
 }
 
 fn check_cancel(cancel: &AtomicBool) -> Result<()> {
@@ -1032,5 +1071,14 @@ mod tests {
         fs::write(dir.path().join("asr.stderr"), b"noise").unwrap();
         fs::write(dir.path().join("audio16k.wav"), b"RIFF").unwrap();
         assert!(find_output(dir.path(), &prefix).is_none());
+    }
+
+    #[test]
+    fn only_empty_segments_count_as_no_speech() {
+        assert!(has_no_text(include_str!("../tests/fixtures/silence.json")));
+        assert!(has_no_text(r#"{"transcription":[]}"#));
+        assert!(!has_no_text(include_str!("../tests/fixtures/en.json")));
+        assert!(!has_no_text(r#"{"transcription":[{}]}"#));
+        assert!(!has_no_text("not json"));
     }
 }

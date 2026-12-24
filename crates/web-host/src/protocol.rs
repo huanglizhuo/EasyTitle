@@ -10,32 +10,86 @@ pub const MAX_IN: usize = 64 * 1024 * 1024;
 /// Chrome drops the connection on a larger host message.
 pub const MAX_OUT: usize = 1024 * 1024 - 1;
 
+/// Unknown fields are ignored; numbers are validated by the receiver.
 #[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "lowercase")]
+#[serde(
+    tag = "type",
+    rename_all = "lowercase",
+    rename_all_fields = "camelCase"
+)]
 pub enum Incoming {
     Hello {
         protocol: u32,
-        #[serde(rename = "extVersion")]
         ext_version: String,
+    },
+    Start {
+        session: String,
+        source: String,
+        duration_ms: Option<f64>,
+    },
+    Media {
+        session: String,
+        stream: u64,
+        seq: u64,
+        offset_ms: f64,
+        // `init` is part of the contract, but the host only concatenates.
+        data: String,
+    },
+    Playback {
+        session: String,
+        media_ms: f64,
+        rate: f64,
+        paused: bool,
+    },
+    Stop {
+        session: String,
     },
 }
 
-#[derive(Serialize)]
-#[serde(tag = "type", rename_all = "lowercase")]
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Line {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub text: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(
+    tag = "type",
+    rename_all = "lowercase",
+    rename_all_fields = "camelCase"
+)]
 pub enum Outgoing {
     Hello {
         protocol: u32,
-        #[serde(rename = "hostVersion")]
         host_version: &'static str,
+    },
+    Status {
+        session: String,
+        phase: &'static str,
+        processed: Vec<(i64, i64)>,
+    },
+    Cues {
+        session: String,
+        from: i64,
+        to: i64,
+        cues: Vec<Line>,
+    },
+    Resend {
+        session: String,
+        stream: u64,
     },
     Error {
         code: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
         retryable: bool,
         detail: &'static str,
         // Only on VERSION, so the extension can tell which side to update.
         #[serde(skip_serializing_if = "Option::is_none")]
         protocol: Option<u32>,
-        #[serde(rename = "hostVersion", skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "Option::is_none")]
         host_version: Option<&'static str>,
     },
 }
@@ -44,7 +98,19 @@ impl Outgoing {
     pub fn error(code: &'static str, retryable: bool, detail: &'static str) -> Self {
         Self::Error {
             code,
+            session: None,
             retryable,
+            detail,
+            protocol: None,
+            host_version: None,
+        }
+    }
+
+    pub fn session_error(session: &str, code: &'static str, detail: &'static str) -> Self {
+        Self::Error {
+            code,
+            session: Some(session.to_owned()),
+            retryable: false,
             detail,
             protocol: None,
             host_version: None,
