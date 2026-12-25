@@ -48,8 +48,9 @@ const JOIN_TIGHT_HEAD: &str = ".,;:!?…·%‰°)]}、，；：！？）】》�
 
 /// Parse crispasr `-ojf` JSON (or a compatible segment shape) into cues.
 pub fn parse_asr(json: &str) -> Result<Vec<Cue>> {
-    let root: Value =
+    let mut root: Value =
         serde_json::from_str(json.trim_start_matches('\u{feff}')).context("ASR JSON 解析失败")?;
+    merge_word_pieces(&mut root);
     let raw = collect_raw_segments(&root)?;
     let segs = build_segments(raw);
     let mut cues: Vec<Cue> = Vec::new();
@@ -64,13 +65,11 @@ pub fn parse_asr(json: &str) -> Result<Vec<Cue>> {
 
 /// In Chinese and Japanese audio crispasr splits Latin words into pieces
 /// ("Fr", "ame") while the segment text has them whole. Merge pieces that the
-/// text does not separate, before [`parse_asr`]. A segment whose words do not
-/// line up with its text is left as it is.
-pub(crate) fn merge_word_pieces(json: &str) -> String {
-    let Ok(mut root) = serde_json::from_str::<Value>(json.trim_start_matches('\u{feff}')) else {
-        return json.to_owned();
-    };
-    if let Some(segments) = root["transcription"].as_array_mut() {
+/// text does not separate. A segment whose words do not line up with its text
+/// is left as it is.
+fn merge_word_pieces(root: &mut Value) {
+    // `get_mut`, not indexing: the root may be a bare array.
+    if let Some(segments) = root.get_mut("transcription").and_then(Value::as_array_mut) {
         for segment in segments {
             let Some(text) = segment["text"].as_str().map(str::to_owned) else {
                 continue;
@@ -82,7 +81,6 @@ pub(crate) fn merge_word_pieces(json: &str) -> String {
             }
         }
     }
-    root.to_string()
 }
 
 fn merged_words(text: &str, words: &[Value]) -> Option<Vec<Value>> {
@@ -1091,7 +1089,7 @@ mod tests {
     }
 
     fn merged(text: &str, pieces: &[&str]) -> Vec<Cue> {
-        parse_asr(&merge_word_pieces(&asr(text, pieces))).unwrap()
+        parse_asr(&asr(text, pieces)).unwrap()
     }
 
     #[test]
@@ -1106,8 +1104,8 @@ mod tests {
             "还", "有", "阿", "斯", "卡", "伦", "L", "og", "os", "不", "再", "说",
         ];
         assert_eq!(merged(text, &pieces)[0].text, text);
-        let json = merge_word_pieces(&asr(text, &pieces));
-        let root: Value = serde_json::from_str(&json).unwrap();
+        let mut root: Value = serde_json::from_str(&asr(text, &pieces)).unwrap();
+        merge_word_pieces(&mut root);
         let words = root["transcription"][0]["words"].as_array().unwrap();
         assert_eq!(words.len(), 10);
         assert_eq!(words[6]["text"], "Logos");
@@ -1124,10 +1122,10 @@ mod tests {
             "살인의 추억을"
         );
         let json = asr("Frame.", &["Fr", "om", "."]);
-        assert_eq!(
-            serde_json::from_str::<Value>(&merge_word_pieces(&json)).unwrap(),
-            serde_json::from_str::<Value>(&json).unwrap()
-        );
+        let before: Value = serde_json::from_str(&json).unwrap();
+        let mut root = before.clone();
+        merge_word_pieces(&mut root);
+        assert_eq!(root, before);
     }
 
     #[test]

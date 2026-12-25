@@ -155,7 +155,6 @@ pub fn recognize_wav(
     if has_no_text(&json) {
         return Ok(Vec::new());
     }
-    let json = crate::subtitle::merge_word_pieces(&json);
     crate::subtitle::parse_asr(&json).context("解析识别结果失败")
 }
 

@@ -315,7 +315,7 @@ ffmpeg -hide_banner -nostats -loglevel info -copyts
 - 播放位置已接近时，未完句也要发布，之后由范围替换修正。
 - 本段在一个词的中间结束时，识别器会漏掉这个词，下一段又从半个词开始（实测「Bicycles」变成「Vehicles」）。所以本段结尾有声音时，把最后 1.5 秒内停顿之后的部分留给下一段；没有停顿则无法避免。
 - 停顿之后的首词，识别器偶尔把起点标到停顿里（实测早 2 秒）。字幕起点落在静音上时，移到真正出声的位置。
-- 中文、日文声音中的拉丁单词会被识别器拆成几块，按该段完整文字重新合并。
+- 中文、日文声音中的拉丁单词会被识别器拆成几块，按该段完整文字重新合并。在 `parse_asr` 中处理，本地文件字幕与已有识别缓存同样生效。
 - 数值是初始值，根据阶段 0 与阶段 6 的测量调整。
 
 ### 6.3 调度
@@ -374,7 +374,7 @@ host 在内存中保存当前会话的字幕，用现有 `subtitle::render` 生�
 | `recognize.rs` | 从 `recognize_prepared` 抽出 `recognize_wav(wav, model, lang, cancel, report)`。网页字幕直接调用它，不写 `data_dir()/cache` |
 | `translate.rs` | `TranslatorSession` 增加带上下文的翻译方法；原方法不变 |
 | `lib.rs` | 抽出会话复用判断 `ensure_session`，供两处共用；`ensure_session_observed` 在进程启动时回报 PID；公开 `detect_lang` |
-| `subtitle.rs` | 只修复韩语词间空格丢失，本地文件字幕同样受益。首版不解析外部 VTT/SRT，平台字幕以结构化数据传入 |
+| `subtitle.rs` | 修复韩语词间空格丢失，合并中文、日文声音中被拆开的拉丁单词，本地文件字幕同样受益。首版不解析外部 VTT/SRT，平台字幕以结构化数据传入 |
 
 nano 模型：
 
