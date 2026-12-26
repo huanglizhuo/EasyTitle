@@ -26,6 +26,8 @@ pub enum Incoming {
         session: String,
         source: String,
         duration_ms: Option<f64>,
+        /// The sound is recorded as it plays, so cues are always late.
+        live: Option<bool>,
         asr: Option<String>,
         target: Option<String>,
         mode: Option<String>,
@@ -50,6 +52,15 @@ pub enum Incoming {
         // `init` is part of the contract, but the host only concatenates.
         data: String,
     },
+    /// Subtitles the extension already has for `from..to` ms: from the site's
+    /// own track, or kept from an earlier session. Nothing there is recognised.
+    Cues {
+        session: String,
+        from: f64,
+        to: f64,
+        language: Option<String>,
+        cues: Vec<Given>,
+    },
     Playback {
         session: String,
         media_ms: f64,
@@ -59,6 +70,16 @@ pub enum Incoming {
     Stop {
         session: String,
     },
+}
+
+/// One line of an incoming `cues`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Given {
+    pub start_ms: f64,
+    pub end_ms: f64,
+    pub text: String,
+    pub translation: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -90,6 +111,8 @@ pub enum Outgoing {
     Hello {
         protocol: u32,
         host_version: &'static str,
+        /// What this host understands beyond protocol 1.
+        features: &'static [&'static str],
     },
     Status {
         session: String,

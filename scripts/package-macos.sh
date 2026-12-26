@@ -142,6 +142,13 @@ cp "$crisp_bin/THIRD_PARTY_NOTICES.txt" "$resources/CRISPASR-THIRD_PARTY_NOTICES
 cp "$crisp_bin/LICENSE-llama.cpp.txt" "$resources/LICENSE-llama.cpp.txt"
 [ -f "$PWD/licenses/GPL-3.0.txt" ] || die "缺少 licenses/GPL-3.0.txt"
 cp "$PWD/licenses/GPL-3.0.txt" "$resources/LICENSE-ffmpeg-GPL-3.0.txt"
+[ -f "$PWD/assets/AppIcon.icns" ] || die "缺少 assets/AppIcon.icns"
+cp "$PWD/assets/AppIcon.icns" "$resources/AppIcon.icns"
+# The extension, for the app to copy out for Chrome. Its tests stay behind.
+ditto "$PWD/extension" "$resources/extension"
+rm -rf "$resources/extension/test"
+find "$resources/extension" -name '.*' -delete
+[ -f "$resources/extension/manifest.json" ] || die "缺少 extension/manifest.json"
 cat > "$resources/THIRD_PARTY_NOTICES.txt" <<EOF
 Bundled command-line tools and libraries
 ========================================
@@ -174,6 +181,8 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
     <string>EasyTitle</string>
     <key>CFBundleExecutable</key>
     <string>EasyTitle</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>com.easytitle.app</string>
     <key>CFBundleInfoDictionaryVersion</key>

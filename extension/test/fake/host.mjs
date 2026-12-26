@@ -1,6 +1,7 @@
 // Test-only stand-in for easytitle-host: the phase 3 protocol, no engines.
 // Everything is steered through files in $TR_DATA_DIR:
 //   fake.json   {have?: ["2b","mt"], fail?: code, downloadMs?: n, hello?: "busy"|"version"}
+// `cues` are sent straight back, as the host does with ones it was given.
 //   push.jsonl  messages sent to the extension as they are appended; "$session" is filled in
 //   log.jsonl   what the extension sent (media payloads left out)
 import fs from "node:fs";
@@ -71,7 +72,7 @@ function receive(msg) {
   if (msg.type === "hello") {
     const { hello } = control();
     if (hello === "busy") return send({ type: "error", code: "BUSY", retryable: true });
-    send({ type: "hello", protocol: hello === "version" ? 2 : 1, hostVersion: "0.0.0-fake" });
+    send({ type: "hello", protocol: hello === "version" ? 2 : 1, hostVersion: "0.0.0-fake", features: ["cues"] });
   } else if (msg.type === "models") {
     models(msg);
   } else if (msg.type === "start") {
@@ -79,6 +80,10 @@ function receive(msg) {
     session = msg.session;
     if (needed(msg).every((id) => have.has(id))) send({ type: "status", session, phase: "waiting", processed: [], preparedMs: null });
     else send({ type: "error", code: "MODEL_MISSING", session, retryable: false, detail: "model missing" });
+  } else if (msg.type === "cues") {
+    const { from, to, cues } = msg;
+    send({ type: "cues", session: msg.session, from, to, cues });
+    send({ type: "status", session: msg.session, phase: "idle", processed: [[from, to]], preparedMs: to, behind: false });
   } else if (msg.type === "stop") {
     session = null;
   }

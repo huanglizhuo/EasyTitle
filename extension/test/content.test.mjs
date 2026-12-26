@@ -59,8 +59,42 @@ test("popup subtitle text", () => {
     const { on, button, text } = subtitleView(state, tab, true);
     return { on, button, text };
   };
-  assert.deepEqual(show({ active }, 1), { on: true, button: "关闭字幕", text: "播放器缓冲 · 已准备到 03:25" });
+  assert.deepEqual(show({ active }, 1), { on: true, button: "关闭字幕", text: "语音识别 · 已准备到 03:25" });
   assert.deepEqual(show({ active }, 2), { on: false, button: "关闭字幕", text: "字幕正在另一个标签页继续；播放此页视频后会自动切换过来" });
-  assert.equal(show({ active: { ...active, preparedMs: null } }, 1).text, "播放器缓冲 · 正在识别…");
+  assert.equal(show({ active: { ...active, preparedMs: null } }, 1).text, "语音识别 · 正在识别…");
   assert.equal(subtitleView({ active: { ...active, behind: true } }, 1, true).behind, true);
+});
+
+test("subtitle track: the video's language, else showing, default, first; the target language last", () => {
+  const t = (language, extra = {}) => ({ track: { kind: "subtitles", mode: "disabled", language, ...extra }, default: false });
+  const zh = t("zh-CN", { mode: "showing" });
+  const fr = t("fr");
+  const de = { ...t("de"), default: true };
+  const en = t("en-US", { kind: "captions" });
+  const chapters = t("en", { kind: "chapters", mode: "showing" });
+  const pick = (list, source = "auto") => EasyPick.track(list, source, "zh");
+  assert.equal(pick([chapters, zh, fr, de, en]), de.track);
+  assert.equal(pick([zh, fr, en]), fr.track);
+  assert.equal(pick([zh, fr, t("es", { mode: "showing" })]).language, "es");
+  assert.equal(pick([zh, de, en], "en"), en.track);
+  assert.equal(pick([zh, fr], "ja"), null);
+  assert.equal(pick([chapters, zh]), zh.track);
+  assert.equal(pick([chapters]), null);
+});
+
+test("subtitle track: cues are read as bounded plain text, exact repeats dropped", () => {
+  const cue = (startTime, endTime, text) => ({ startTime, endTime, text });
+  const rich = { startTime: 3, endTime: 4, getCueAsHTML: () => ({ textContent: " bold " }) };
+  const got = EasyPick.lines([
+    rich, cue(1, 2, "a"), cue(1, 2, "a"), cue(2, 2, "empty range"), cue(NaN, 2, "x"), cue(-1, 2, "x"), cue(5, 6, "  "),
+    cue(7, 8, "y".repeat(2001)), cue(9, 10, "half \ud800"),
+  ]);
+  assert.deepEqual(got.map((c) => [c.startMs, c.endMs, c.text.length > 100 ? c.text.length : c.text]), [
+    [1000, 2000, "a"], [3000, 4000, "bold"], [7000, 8000, 2000], [9000, 10000, "half \ufffd"],
+  ]);
+});
+
+test("the status line says where the subtitles come from", () => {
+  const active = { tabId: 1, phase: "idle", preparedMs: 205000, behind: false, source: "track" };
+  assert.equal(subtitleView({ active }, 1, true).text, "网站字幕 · 已准备到 03:25");
 });

@@ -1,5 +1,6 @@
 import { PROTOCOL, fromMessage, fromDisconnect, modelsFor } from "./status.js";
 import { createSessions } from "./session.js";
+import { createTabAudio } from "./tabaudio.js";
 import "./settings.js";
 
 const HOST = "com.easytitle.host";
@@ -7,6 +8,13 @@ const popups = new Set();
 let port = null;
 let status = { state: "connecting" };
 let models = null; // the host's last `models` message
+let cues = false; // whether the host takes `cues`; a promise until it has said hello
+let saidHello = () => {};
+
+function answered(can) {
+  saidHello(can);
+  cues = can;
+}
 let settings = EasySettings.valid();
 const loaded = chrome.storage.local.get("settings").then((stored) => {
   settings = EasySettings.valid(stored.settings);
@@ -29,6 +37,7 @@ function drop() {
   port?.disconnect();
   port = null;
   models = null;
+  answered(false);
   sessions.hostGone();
 }
 
@@ -47,6 +56,7 @@ const sessions = createSessions({
   ready: (asr, mode) => models?.state === "ready" && modelsFor(models, { asr, mode }),
   missing: (asr, mode) => modelsFor(models, { asr, mode }) && models.state !== "ready",
   now: () => Date.now(),
+  site: (tabId) => chrome.tabs.get(tabId).then((tab) => EasySettings.site(tab.url), () => ""),
   async probe(tabId) {
     try {
       await chrome.tabs.sendMessage(tabId, { type: "probe" });
@@ -56,15 +66,23 @@ const sessions = createSessions({
     }
   },
   wait: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  cues: () => cues,
+  tab: createTabAudio(chrome),
+  url: (tabId) => chrome.tabs.get(tabId).then((tab) => tab.url, () => ""),
+  store: chrome.storage.session,
   uuid: () => crypto.randomUUID(),
   changed: () => publish(status),
 });
 
+const front = async () => (await chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0];
+
 // Subtitles go to the tab in front, which the worker looks up itself.
-async function follow(force = false) {
+// `only`: the tab a button was clicked in, which must be that one.
+async function follow(force = false, only) {
   await loaded;
   if (!settings.enabled) return;
-  const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  const tab = await front();
+  if (only !== undefined && tab?.id !== only) return;
   sessions.follow(/^https?:/.test(tab?.url) ? tab.id : null, force);
 }
 
@@ -73,6 +91,7 @@ function connect() {
   publish({ state: "connecting" });
   const native = chrome.runtime.connectNative(HOST);
   port = native;
+  cues = new Promise((resolve) => (saidHello = resolve));
   native.onMessage.addListener((msg) => {
     if (native !== port) return;
     if (msg.type === "models") {
@@ -86,6 +105,7 @@ function connect() {
     if (status.state === "busy" || status.state === "version") return drop();
     sessions.fromHost(msg);
     if (msg.type === "hello") {
+      answered(Array.isArray(msg.features) && msg.features.includes("cues"));
       loaded.then(() => askModels());
       follow();
     }
@@ -96,6 +116,7 @@ function connect() {
     if (native !== port) return;
     port = null;
     models = null;
+    answered(false);
     sessions.hostGone();
     publish(fromDisconnect(status, error));
   });
@@ -123,7 +144,7 @@ chrome.runtime.onConnect.addListener((client) => {
     if (msg === "retry") connect();
     if (!fromPopup(client.sender)) return;
     if (msg?.type === "download" || msg?.type === "cancel") return askModels(msg.type);
-    if (msg?.type === "start") follow(true);
+    if (msg?.type === "start") follow(msg.tab === true ? "tab" : "user");
   });
   if (!port) return connect();
   client.postMessage(snapshot());
@@ -138,6 +159,27 @@ chrome.storage.onChanged.addListener((changes, area) => {
   sessions.sync();
   if (before.enabled && !settings.enabled) sessions.off();
   else if (!before.enabled && settings.enabled) follow(true);
+  const added = settings.blockedSites.filter((site) => !before.blockedSites.includes(site));
+  if (added.length) block(added);
+  else if (before.blockedSites.some((site) => !settings.blockedSites.includes(site))) follow();
+});
+
+async function block(sites) {
+  await sessions.block(sites);
+  // A button left parked on such a page goes too.
+  for (const tab of await chrome.tabs.query({})) {
+    if (sites.includes(EasySettings.site(tab.url))) chrome.tabs.sendMessage(tab.id, { type: "unpark" }).catch(() => {});
+  }
+}
+
+chrome.commands.onCommand.addListener(async (command) => {
+  await loaded;
+  if (command !== "cycle" || !settings.enabled) return;
+  const tab = await front();
+  if (!/^https?:/.test(tab?.url)) return;
+  const { mode, start, tab: sound } = sessions.cycle(tab.id);
+  if (mode) await chrome.storage.local.set({ settings: { ...settings, mode } });
+  if (start) follow(sound ? "tab" : "user");
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => sessions.close(tabId));
@@ -147,10 +189,22 @@ chrome.windows.onFocusChanged.addListener((windowId) => {
 });
 // Also covers what content.js cannot hear: videos in closed shadow roots, and unmuting.
 chrome.tabs.onUpdated.addListener((tabId, changes) => {
+  if (changes.url) sessions.moved(tabId, changes.url);
   if (changes.audible === true) follow();
 });
-// Only a hint to look; it carries no authority.
+// From the offscreen page (no tab, its own address) and our content script. "playing" is only a hint; "start",
+// "tab" and "panel" come from a click on the in-player button.
 chrome.runtime.onMessage.addListener((msg, sender) => {
-  if (msg?.type === "playing" && sender.id === chrome.runtime.id && sender.tab) follow();
+  if (sender.id !== chrome.runtime.id) return;
+  if (!sender.tab) {
+    if (msg?.from === "offscreen" && sender.url === chrome.runtime.getURL("offscreen.html")) sessions.fromTab(msg);
+    return;
+  }
+  if (msg?.type === "playing") follow();
+  else if (msg?.type === "start") follow("user", sender.tab.id);
+  else if (msg?.type === "tab") follow("tab", sender.tab.id);
+  else if (msg?.type === "encrypted") sessions.protect(sender.tab.id);
+  // Chrome 127+; older versions only show the notice on the video.
+  else if (msg?.type === "panel" && sender.tab.active) chrome.action.openPopup?.().catch(() => {});
 });
 follow();

@@ -9,7 +9,11 @@ p { margin: 0; }
 #notice { margin-bottom: 12px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; }
 #title { margin: 0 0 4px; font-size: 15px; font-weight: 600; }
 #hint { margin: 0 0 12px; color: var(--muted); }
-#subtitle, #warning { margin-top: 8px; }
+#subtitle { margin-bottom: 8px; font-size: 15px; font-weight: 600; }
+#warning { margin-top: 8px; }
+#retry { margin-bottom: 12px; }
+#site-row { margin: 10px 0 0; }
+#site-row small { display: block; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 p:empty { display: none; }
 .card { margin-top: 12px; padding: 10px; border: 1px solid var(--line); border-radius: 6px; }
 .card p { margin-bottom: 6px; }
@@ -24,6 +28,7 @@ form { margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--line); }
 label { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 6px; }
 select, input[type="range"] { width: 190px; font: inherit; accent-color: var(--accent); }
 input[type="range"] { margin: 0; }
+input[type="checkbox"] { accent-color: var(--accent); width: 16px; height: 16px; margin: 0; }
 summary { cursor: pointer; margin: 4px 0 8px; color: var(--muted); }
 .note { margin: -2px 0 8px; font-size: 12px; color: var(--muted); }
 a { color: var(--accent); }

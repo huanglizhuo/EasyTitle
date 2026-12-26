@@ -20,29 +20,173 @@ mod queue_view;
 use queue::{Item, Queue, Status};
 
 use gpui::{
-    Anchor, App, Bounds, ClickEvent, Context, Div, ExternalPaths, FontWeight, IntoElement,
-    ParentElement, QuitMode, Render, SharedString, Task, TitlebarOptions, Window, WindowBounds,
-    WindowOptions, anchored, deferred, div, prelude::*, px, relative, rgb, rgba, size,
+    Anchor, App, Bounds, ClickEvent, ClipboardItem, Context, Div, ExternalPaths, FontWeight,
+    IntoElement, ParentElement, QuitMode, Render, SharedString, Subscription, Task,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, anchored, deferred, div, prelude::*, px,
+    relative, rgb, rgba, size,
 };
 use gpui_platform::application;
 use tr_core::{AsrChoice, DEFAULT_MT_BYTES, Format, Job, Mode, SOURCES, TARGETS};
 
-// 品牌色:暖白底色，湛青点缀。
-const BG: u32 = 0xF7F4EF;
-const CARD: u32 = 0xFFFFFF;
-const BORDER: u32 = 0xE4DED2;
-const TEXT: u32 = 0x2A2620;
-const LABEL: u32 = 0x6B655B;
-const TEXT_DIM: u32 = 0x736D62;
-const TEXT_FAINT: u32 = 0x797164;
-const TRACK: u32 = 0xEAE5DA;
-const TEAL: u32 = 0x0F766E;
-const TEAL_DARK: u32 = 0x0C5F58;
-const TEAL_SOFT: u32 = 0xEAF3F0;
-const TEAL_BORDER: u32 = 0xC5DBD5;
-const RED: u32 = 0xA33A2B;
-const RED_SOFT: u32 = 0xF9EDEA;
-const RED_BORDER: u32 = 0xE3C7C0;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum ThemeMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemeMode {
+    fn from_name(name: &str) -> Self {
+        match name {
+            "light" => Self::Light,
+            "dark" => Self::Dark,
+            _ => Self::System,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    fn appearance(self) -> Option<gpui::WindowAppearance> {
+        match self {
+            Self::System => None,
+            Self::Light => Some(gpui::WindowAppearance::Light),
+            Self::Dark => Some(gpui::WindowAppearance::Dark),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Palette {
+    bg: u32,
+    card: u32,
+    border: u32,
+    text: u32,
+    label: u32,
+    text_dim: u32,
+    text_faint: u32,
+    track: u32,
+    teal: u32,
+    teal_dark: u32,
+    teal_button: u32,
+    teal_button_hover: u32,
+    teal_soft: u32,
+    teal_border: u32,
+    teal_tint: u32,
+    teal_tint_strong: u32,
+    teal_border_hover: u32,
+    on_teal: u32,
+    red: u32,
+    red_soft: u32,
+    red_border: u32,
+    border_strong: u32,
+    drop_border: u32,
+    menu_border: u32,
+    hover_bg: u32,
+    seg_bg: u32,
+    seg_hover: u32,
+    chip_border: u32,
+    disabled_bg: u32,
+    disabled_text: u32,
+}
+
+// 浅色:暖白底色，湛青点缀。深色:暖炭灰底，明亮青绿点缀。
+const LIGHT_PALETTE: Palette = Palette {
+    bg: 0xF7F4EF,
+    card: 0xFFFFFF,
+    border: 0xE4DED2,
+    text: 0x2A2620,
+    label: 0x6B655B,
+    text_dim: 0x736D62,
+    text_faint: 0x797164,
+    track: 0xEAE5DA,
+    teal: 0x0F766E,
+    teal_dark: 0x0C5F58,
+    teal_button: 0x0F766E,
+    teal_button_hover: 0x0C5F58,
+    teal_soft: 0xEAF3F0,
+    teal_border: 0xC5DBD5,
+    teal_tint: 0x0F766E14,
+    teal_tint_strong: 0x0F766E1F,
+    teal_border_hover: 0x9DB8B2,
+    on_teal: 0xFFFFFF,
+    red: 0xA33A2B,
+    red_soft: 0xF9EDEA,
+    red_border: 0xE3C7C0,
+    border_strong: 0xC8C0B2,
+    drop_border: 0xDAD3C5,
+    menu_border: 0xD9D2C4,
+    hover_bg: 0xF3F0E9,
+    seg_bg: 0xEDE8DF,
+    seg_hover: 0xF4F1EA,
+    chip_border: 0xDDD6C9,
+    disabled_bg: 0xDCD6CA,
+    disabled_text: 0x655E54,
+};
+
+const DARK_PALETTE: Palette = Palette {
+    bg: 0x1A1917,
+    card: 0x242320,
+    border: 0x3A3732,
+    text: 0xECE8E0,
+    label: 0xB5AFA3,
+    text_dim: 0xA8A296,
+    text_faint: 0x8F897D,
+    track: 0x35322D,
+    teal: 0x2DB5A6,
+    teal_dark: 0x4AD6C4,
+    teal_button: 0x0F766E,
+    teal_button_hover: 0x149184,
+    teal_soft: 0x1D3632,
+    teal_border: 0x2D5750,
+    teal_tint: 0x2DB5A626,
+    teal_tint_strong: 0x2DB5A633,
+    teal_border_hover: 0x3E7E75,
+    on_teal: 0xFFFFFF,
+    red: 0xEE7B6B,
+    red_soft: 0x3A2421,
+    red_border: 0x6B3B34,
+    border_strong: 0x5A554C,
+    drop_border: 0x4A463F,
+    menu_border: 0x45413B,
+    hover_bg: 0x302E2A,
+    seg_bg: 0x191816,
+    seg_hover: 0x2E2C28,
+    chip_border: 0x48443D,
+    disabled_bg: 0x33302B,
+    disabled_text: 0x8A8479,
+};
+
+fn palette(mode: ThemeMode, system: gpui::WindowAppearance) -> Palette {
+    use gpui::WindowAppearance as W;
+    let dark = match mode {
+        ThemeMode::Light => false,
+        ThemeMode::Dark => true,
+        ThemeMode::System => matches!(system, W::Dark | W::VibrantDark),
+    };
+    if dark { DARK_PALETTE } else { LIGHT_PALETTE }
+}
+
+fn load_theme(path: &Path) -> ThemeMode {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|value| value.get("theme")?.as_str().map(ThemeMode::from_name))
+        .unwrap_or_default()
+}
+
+fn save_theme(path: &Path, mode: ThemeMode) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, format!("{{\"theme\":\"{}\"}}\n", mode.name()))
+}
 
 const MEDIA_EXTS: &[&str] = &[
     "mp4", "mkv", "mov", "avi", "webm", "m4v", "flv", "ts", "mp3", "wav", "m4a", "flac", "aac",
@@ -77,6 +221,20 @@ struct Onboarding {
     progress: f32,
     error: Option<String>,
     cancel: Option<Arc<AtomicBool>>,
+    setup: Setup,
+    copied: bool,
+    /// Refreshes `setup`; ends when the onboarding is dropped.
+    poll: Option<Task<()>>,
+}
+
+/// What the three setup steps show. Read from disk, so never during render.
+#[derive(Default, PartialEq)]
+struct Setup {
+    asr_ready: bool,
+    mt_ready: bool,
+    chrome_enabled: bool,
+    /// The extension version the host last heard from.
+    seen: Option<String>,
 }
 
 impl Onboarding {
@@ -89,6 +247,9 @@ impl Onboarding {
             progress: 0.0,
             error: None,
             cancel: None,
+            setup: Setup::default(),
+            copied: false,
+            poll: None,
         }
     }
 }
@@ -134,6 +295,7 @@ struct AppView {
     menu_close_guard: bool,
     advanced: bool,
     browser_error: Option<String>,
+    extension: browser::Extension,
     asr_choice: AsrChoice,
     asr_model: Option<PathBuf>,
     mt_model: Option<PathBuf>,
@@ -148,6 +310,9 @@ struct AppView {
     model_worker: Option<thread::JoinHandle<()>>,
     model_task: Option<Task<()>>,
     drag_hover: bool,
+    theme: ThemeMode,
+    theme_path: PathBuf,
+    _appearance_sub: Subscription,
 }
 
 impl Drop for AppView {
@@ -171,8 +336,22 @@ impl Drop for AppView {
 }
 
 impl AppView {
-    fn new() -> Self {
-        Self {
+    fn new(theme: ThemeMode, theme_path: PathBuf, window: &Window, cx: &mut Context<Self>) -> Self {
+        let _appearance_sub = window.observe_window_appearance(|window, _| window.refresh());
+        let extension = std::env::current_exe()
+            .map(|exe| {
+                let source = browser::extension_source(&exe);
+                browser::install_extension(source.as_deref(), &tr_core::data_dir())
+            })
+            .unwrap_or_default();
+        if let Some(err) = &extension.error {
+            eprintln!("{err}");
+        }
+        let mut view = Self {
+            extension,
+            theme,
+            theme_path,
+            _appearance_sub,
             queue: Queue::default(),
             notice: None,
             source: "auto",
@@ -193,11 +372,28 @@ impl AppView {
             worker: None,
             job_task: None,
             pick_task: None,
-            onboarding: tr_core::should_show_onboarding().then(Onboarding::new),
+            onboarding: None,
             model_worker: None,
             model_task: None,
             drag_hover: false,
+        };
+        if tr_core::should_show_onboarding() {
+            Self::open_onboarding(&mut view, cx);
         }
+        view
+    }
+
+    fn palette(&self, cx: &App) -> Palette {
+        palette(self.theme, cx.window_appearance())
+    }
+
+    fn set_theme(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
+        self.theme = mode;
+        cx.set_window_appearance(mode.appearance());
+        if let Err(err) = save_theme(&self.theme_path, mode) {
+            eprintln!("保存主题设置失败：{err}");
+        }
+        cx.notify();
     }
 
     fn enqueue(&mut self, paths: impl IntoIterator<Item = PathBuf>, cx: &mut Context<Self>) {
@@ -502,15 +698,18 @@ impl AppView {
         }
         if let Some(choice) = ASR_CHOICES.get(i) {
             this.asr_choice = *choice;
+            this.refresh_setup();
         }
     }
 
     fn asr_choice_control(&mut self, cx: &mut Context<Self>) -> Div {
+        let p = self.palette(cx);
         let selected = ASR_CHOICES
             .iter()
             .position(|c| *c == self.asr_choice)
             .unwrap_or(0);
         Self::control_col(
+            p,
             "识别模型档位",
             self.segmented(
                 "asr-choice-seg",
@@ -556,10 +755,12 @@ impl AppView {
             _ => Err("无法确定用户目录或程序位置。".into()),
         };
         this.browser_error = result.err();
+        this.refresh_setup();
         cx.notify();
     }
 
     fn browser_section(&mut self, cx: &mut Context<Self>) -> Div {
+        let p = self.palette(cx);
         let enabled = browser::base_dir().is_some_and(|base| browser::is_enabled(&base));
         div()
             .flex()
@@ -571,13 +772,13 @@ impl AppView {
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    .child(div().text_sm().text_color(rgb(LABEL)).child("浏览器字幕"))
+                    .child(div().text_sm().text_color(rgb(p.label)).child("浏览器字幕"))
                     .child(
                         div()
                             .flex_grow(1.)
                             .text_sm()
-                            .when(enabled, |el| el.text_color(rgb(TEAL_DARK)))
-                            .when(!enabled, |el| el.text_color(rgb(TEXT_DIM)))
+                            .when(enabled, |el| el.text_color(rgb(p.teal_dark)))
+                            .when(!enabled, |el| el.text_color(rgb(p.text_dim)))
                             .child(if enabled {
                                 "Chrome · 已启用"
                             } else {
@@ -591,11 +792,22 @@ impl AppView {
                         cx,
                     )),
             )
-            .child(div().text_xs().text_color(rgb(TEXT_FAINT)).child(
-                "扩展安装：在 Chrome 打开 chrome://extensions，开启「开发者模式」，点「加载已解压的扩展程序」，选择解压后的 extension 文件夹。",
-            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(p.text_faint))
+                            .child("安装或重新加载扩展"),
+                    )
+                    .child(self.chip("browser-setup", "安装引导", Self::open_onboarding, cx)),
+            )
             .when_some(self.browser_error.clone(), |el, msg| {
-                el.child(div().text_xs().text_color(rgb(RED)).child(msg))
+                el.child(div().text_xs().text_color(rgb(p.red)).child(msg))
             })
     }
 
@@ -610,11 +822,66 @@ impl AppView {
         cx.notify();
     }
 
-    fn open_model_download(this: &mut Self, cx: &mut Context<Self>) {
+    fn open_onboarding(this: &mut Self, cx: &mut Context<Self>) {
         if this.model_worker.is_some() {
             return;
         }
-        this.onboarding = Some(Onboarding::new());
+        let mut ob = Onboarding::new();
+        ob.poll = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let updated = this.update(cx, |v, cx| {
+                    if v.refresh_setup() {
+                        cx.notify();
+                    }
+                });
+                if updated.is_err() {
+                    return;
+                }
+            }
+        }));
+        this.onboarding = Some(ob);
+        this.menu = Menu::Closed;
+        this.refresh_setup();
+        cx.notify();
+    }
+
+    /// Re-reads the state behind the setup steps; true if it changed.
+    fn refresh_setup(&mut self) -> bool {
+        let Some(ob) = &mut self.onboarding else {
+            return false;
+        };
+        let setup = Setup {
+            asr_ready: tr_core::cached_asr(self.asr_choice).is_some(),
+            mt_ready: tr_core::cached_mt().is_some(),
+            chrome_enabled: browser::base_dir().is_some_and(|base| browser::is_enabled(&base)),
+            seen: tr_core::extension_seen(&tr_core::data_dir()),
+        };
+        let changed = ob.setup != setup;
+        ob.setup = setup;
+        changed
+    }
+
+    fn reveal_extension(this: &mut Self, cx: &mut Context<Self>) {
+        if let Some(dir) = &this.extension.dir {
+            cx.reveal_path(dir);
+        }
+    }
+
+    fn copy_extensions_url(this: &mut Self, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string("chrome://extensions".into()));
+        if let Some(ob) = &mut this.onboarding {
+            ob.copied = true;
+        }
+        cx.notify();
+    }
+
+    /// Leaves without recording it, so the next start offers the setup again.
+    fn postpone_onboarding(&mut self, cx: &mut Context<Self>) {
+        if self.onboarding.as_ref().is_some_and(|ob| ob.downloading) {
+            return;
+        }
+        self.onboarding = None;
         cx.notify();
     }
 
@@ -665,10 +932,15 @@ impl AppView {
         ob.downloading = false;
         match result {
             Ok(()) => {
+                // Stays open for the browser steps.
                 if let Err(err) = tr_core::complete_onboarding() {
                     self.notice = Some(format!("无法保存引导状态：{err:#}"));
                 }
-                self.onboarding = None;
+                ob.cancelling = false;
+                ob.progress = 0.0;
+                ob.stage.clear();
+                ob.error = None;
+                self.refresh_setup();
             }
             Err(err) => {
                 let cancelled = ob.cancelling || err.contains("已取消");
@@ -692,7 +964,7 @@ impl AppView {
         let choice = self.asr_choice;
         if tr_core::cached_asr(choice).is_some() && (!need_mt || tr_core::cached_mt().is_some()) {
             let _ = tr_core::complete_onboarding();
-            self.onboarding = None;
+            self.refresh_setup();
             cx.notify();
             return;
         }
@@ -762,27 +1034,33 @@ impl AppView {
     }
 
     fn onboarding_view(&mut self, cx: &mut Context<Self>) -> Div {
-        let asr_ready = tr_core::cached_asr(self.asr_choice).is_some();
-        let mt_ready = tr_core::cached_mt().is_some();
-        let (downloading, cancelling, include_mt, progress, stage, error) = match &self.onboarding {
-            Some(ob) => (
-                ob.downloading,
-                ob.cancelling,
-                ob.include_mt,
-                ob.progress.clamp(0.0, 1.0),
-                ob.stage.clone(),
-                ob.error.clone(),
-            ),
-            None => return div(),
+        let p = self.palette(cx);
+        let Some(ob) = &self.onboarding else {
+            return div();
         };
+        let (downloading, cancelling, include_mt, progress, stage, error) = (
+            ob.downloading,
+            ob.cancelling,
+            ob.include_mt,
+            ob.progress.clamp(0.0, 1.0),
+            ob.stage.clone(),
+            ob.error.clone(),
+        );
+        let (asr_ready, mt_ready) = (ob.setup.asr_ready, ob.setup.mt_ready);
+        let chrome_enabled = ob.setup.chrome_enabled;
+        let copied = ob.copied;
+        let seen = ob.setup.seen.is_some();
+        // An older extension than the one shipped here needs a reload.
+        let outdated =
+            seen && self.extension.version.is_some() && ob.setup.seen != self.extension.version;
+        let models_done = asr_ready && mt_ready;
+        let all_done = models_done && chrome_enabled && seen && !outdated;
         let need_asr = !asr_ready;
         let need_mt = include_mt && !mt_ready;
         let remaining_bytes = (if need_asr { self.asr_choice.bytes() } else { 0 })
             + (if need_mt { DEFAULT_MT_BYTES } else { 0 });
         let pct = (progress * 100.).round() as u32;
-        let go_label = if remaining_bytes == 0 {
-            "完成，开始使用".to_owned()
-        } else if need_asr && need_mt {
+        let go_label = if need_asr && need_mt {
             format!("下载全部模型（{}）", gb_text(remaining_bytes))
         } else if need_asr {
             format!("下载识别模型（{}）", gb_text(remaining_bytes))
@@ -808,7 +1086,7 @@ impl AppView {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(title),
                         )
-                        .child(div().text_xs().text_color(rgb(TEXT_DIM)).child(sub)),
+                        .child(div().text_xs().text_color(rgb(p.text_dim)).child(sub)),
                 )
                 .child(
                     div()
@@ -817,49 +1095,95 @@ impl AppView {
                         .rounded_full()
                         .text_xs()
                         .when(ready, |el| {
-                            el.bg(rgb(TEAL_SOFT))
-                                .text_color(rgb(TEAL_DARK))
+                            el.bg(rgb(p.teal_soft))
+                                .text_color(rgb(p.teal_dark))
                                 .child("已就绪")
                         })
                         .when(!ready && pending, |el| {
-                            el.bg(rgba(0x0F766E14))
-                                .text_color(rgb(TEAL_DARK))
+                            el.bg(rgba(p.teal_tint))
+                                .text_color(rgb(p.teal_dark))
                                 .child("待下载")
                         })
                         .when(!ready && !pending, |el| {
-                            el.text_color(rgb(TEXT_FAINT)).child("暂不下载")
+                            el.text_color(rgb(p.text_faint)).child("暂不下载")
                         }),
                 )
         };
 
-        let mut card = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap_3p5()
-            .p_4()
-            .rounded_xl()
-            .bg(rgb(CARD))
-            .border_1()
-            .border_color(rgb(BORDER))
-            .child(model_row(
-                "语音识别模型",
-                match self.asr_choice {
-                    AsrChoice::Cohere2B => "Cohere Transcribe 2 (2B) · Q8_0 · 识别音频中的人声",
-                    AsrChoice::CohereNano => "Cohere Transcribe 2 (nano) · Q8_0 · 识别音频中的人声",
-                },
-                asr_ready,
-                need_asr,
-            ))
-            .child(self.asr_choice_control(cx));
+        let step = |title: &'static str, done: bool, state: &'static str| {
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .px_3()
+                .py_2()
+                .rounded_xl()
+                .bg(rgb(p.card))
+                .border_1()
+                .border_color(rgb(p.border))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(div().font_weight(FontWeight::BOLD).child(title))
+                        .child(
+                            div()
+                                .px_2p5()
+                                .py_0p5()
+                                .rounded_full()
+                                .text_xs()
+                                .when(done, |el| {
+                                    el.bg(rgb(p.teal_soft)).text_color(rgb(p.teal_dark))
+                                })
+                                .when(!done, |el| el.text_color(rgb(p.text_dim)))
+                                .child(state),
+                        ),
+                )
+        };
+
+        let mut card = step(
+            "1  下载模型",
+            models_done,
+            if models_done {
+                "已完成"
+            } else {
+                "未完成"
+            },
+        )
+        .child(model_row(
+            "语音识别模型",
+            match self.asr_choice {
+                AsrChoice::Cohere2B => "Cohere Transcribe 2 (2B) · Q8_0 · 识别音频中的人声",
+                AsrChoice::CohereNano => "Cohere Transcribe 2 (nano) · Q8_0 · 识别音频中的人声",
+            },
+            asr_ready,
+            need_asr,
+        ))
+        .child(
+            self.segmented(
+                "asr-choice-seg",
+                &["2B（默认）· 2.31 GB", "nano（更快更省内存）· 0.50 GB"],
+                ASR_CHOICES
+                    .iter()
+                    .position(|c| *c == self.asr_choice)
+                    .unwrap_or(0),
+                Self::pick_asr_choice,
+                cx,
+            ),
+        );
 
         if !mt_ready {
-            card = card.child(div().h(px(1.)).bg(rgb(BORDER))).child(model_row(
-                "翻译模型",
-                "Hy-MT3-1.8B · Q8_0 · 译文与双语字幕所需",
-                mt_ready,
-                need_mt,
-            ));
+            card = card
+                .child(div().h(px(1.)).bg(rgb(p.border)))
+                .child(model_row(
+                    "翻译模型",
+                    "Hy-MT3-1.8B · Q8_0 · 译文与双语字幕所需",
+                    mt_ready,
+                    need_mt,
+                ));
             let toggle = div()
                 .id("onb-toggle-mt")
                 .flex()
@@ -878,64 +1202,38 @@ impl AppView {
                         .justify_center()
                         .text_size(px(12.))
                         .when(include_mt, |el| {
-                            el.bg(rgb(TEAL))
-                                .border_color(rgb(TEAL))
-                                .text_color(rgb(0xFFFFFF))
+                            el.bg(rgb(p.teal_button))
+                                .border_color(rgb(p.teal_button))
+                                .text_color(rgb(p.on_teal))
                                 .child("✓")
                         })
                         .when(!include_mt, |el| {
-                            el.bg(rgb(CARD)).border_color(rgb(0xC8C0B2))
+                            el.bg(rgb(p.card)).border_color(rgb(p.border_strong))
                         }),
                 )
                 .child("同时下载翻译模型（推荐）");
             card = card.child(if downloading {
                 toggle.opacity(0.6)
             } else {
-                toggle.cursor_pointer()
-                    .hover(|el| el.text_color(rgb(TEAL_DARK)))
+                toggle
+                    .cursor_pointer()
+                    .hover(|el| el.text_color(rgb(p.teal_dark)))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.toggle_onboarding_mt(cx);
                     }))
             });
         }
 
-        let mut panel = div()
-            .w_full()
-            .max_w(px(560.))
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_size(px(22.))
-                            .font_weight(FontWeight::BOLD)
-                            .child("下载本地模型，开始使用"),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(TEXT_DIM))
-                            .child("模型只需下载一次。之后语音识别与翻译均在本机离线运行，不会上传你的音视频。"),
-                    ),
-            )
-            .child(card);
-
         if downloading {
-            panel = panel.child(
+            card = card.child(
                 div()
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .p_4()
-                    .rounded_xl()
-                    .bg(rgb(CARD))
+                    .p_3()
+                    .rounded_lg()
                     .border_1()
-                    .border_color(rgb(TEAL_BORDER))
+                    .border_color(rgb(p.teal_border))
                     .child(
                         div()
                             .flex()
@@ -943,25 +1241,26 @@ impl AppView {
                             .items_center()
                             .justify_between()
                             .gap_2()
+                            .child(div().text_sm().min_w(px(0.)).truncate().child(
+                                if stage.is_empty() {
+                                    "正在下载…".to_owned()
+                                } else {
+                                    stage
+                                },
+                            ))
                             .child(
                                 div()
                                     .text_sm()
-                                    .min_w(px(0.))
-                                    .truncate()
-                                    .child(if stage.is_empty() {
-                                        "正在下载…".to_owned()
-                                    } else {
-                                        stage
-                                    }),
-                            )
-                            .child(div().text_sm().text_color(rgb(TEAL)).child(format!("{pct}%"))),
+                                    .text_color(rgb(p.teal))
+                                    .child(format!("{pct}%")),
+                            ),
                     )
                     .child(
                         div()
                             .w_full()
                             .h(px(6.))
                             .rounded_full()
-                            .bg(rgb(TRACK))
+                            .bg(rgb(p.track))
                             .flex()
                             .items_center()
                             .child(
@@ -969,7 +1268,7 @@ impl AppView {
                                     .h_full()
                                     .w(relative(progress))
                                     .rounded_full()
-                                    .bg(rgb(TEAL)),
+                                    .bg(rgb(p.teal)),
                             ),
                     )
                     .child(
@@ -981,7 +1280,7 @@ impl AppView {
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgb(TEXT_FAINT))
+                                    .text_color(rgb(p.text_faint))
                                     .child("下载中断后可重新点击下载，已完成的模型会自动复用"),
                             )
                             .child(
@@ -991,79 +1290,218 @@ impl AppView {
                                     .py_1()
                                     .rounded_md()
                                     .border_1()
-                                    .border_color(rgb(BORDER))
+                                    .border_color(rgb(p.border))
                                     .text_xs()
                                     .when(!cancelling, |el| {
                                         el.cursor_pointer()
-                                            .text_color(rgb(TEXT_DIM))
-                                            .hover(|e| e.border_color(rgb(RED)).text_color(rgb(RED)))
+                                            .text_color(rgb(p.text_dim))
+                                            .hover(|e| {
+                                                e.border_color(rgb(p.red)).text_color(rgb(p.red))
+                                            })
                                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                                 this.cancel_onboarding_download(cx);
                                             }))
                                     })
-                                    .when(cancelling, |el| el.text_color(rgb(TEXT_FAINT)))
-                                    .child(if cancelling { "正在取消…" } else { "取消下载" }),
+                                    .when(cancelling, |el| el.text_color(rgb(p.text_faint)))
+                                    .child(if cancelling {
+                                        "正在取消…"
+                                    } else {
+                                        "取消下载"
+                                    }),
                             ),
                     ),
             );
         } else {
             if let Some(err) = error {
-                panel = panel.child(
+                card = card.child(
                     div()
                         .w_full()
                         .p_3()
                         .rounded_lg()
                         .border_1()
-                        .border_color(rgb(RED_BORDER))
-                        .bg(rgb(RED_SOFT))
+                        .border_color(rgb(p.red_border))
+                        .bg(rgb(p.red_soft))
                         .text_sm()
-                        .text_color(rgb(RED))
+                        .text_color(rgb(p.red))
                         .child(err),
                 );
             }
-            panel = panel
-                .child(
+            if remaining_bytes > 0 {
+                card = card.child(
                     div()
                         .id("onb-go")
                         .w_full()
-                        .h(px(46.))
+                        .h(px(36.))
                         .flex()
                         .items_center()
                         .justify_center()
                         .rounded_lg()
-                        .bg(rgb(TEAL))
-                        .text_color(rgb(0xFFFFFF))
+                        .bg(rgb(p.teal_button))
+                        .text_color(rgb(p.on_teal))
                         .font_weight(FontWeight::SEMIBOLD)
                         .cursor_pointer()
-                        .hover(|el| el.bg(rgb(TEAL_DARK)))
+                        .hover(|el| el.bg(rgb(p.teal_button_hover)))
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.start_onboarding_download(cx);
                         }))
                         .child(go_label),
-                )
-                .when(remaining_bytes > 0, |el| {
-                    el.child(
+                );
+            }
+        }
+
+        let hint = |text: String| div().text_xs().text_color(rgb(p.text_dim)).child(text);
+        let mut chrome = step(
+            "2  启用 Chrome 支持",
+            chrome_enabled,
+            if chrome_enabled {
+                "已启用"
+            } else {
+                "未启用"
+            },
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(hint("让 Chrome 扩展可以调用本机的识别与翻译。".into()))
+                .when(!chrome_enabled, |el| {
+                    el.child(self.chip("onb-enable", "启用", Self::toggle_browser, cx))
+                }),
+        );
+        if let Some(msg) = self.browser_error.clone() {
+            chrome = chrome.child(div().text_xs().text_color(rgb(p.red)).child(msg));
+        }
+
+        let mut load = step(
+            "3  加载扩展",
+            seen && !outdated,
+            if seen { "已连接过" } else { "未连接" },
+        )
+        .child(hint(
+            "在 Chrome 打开 chrome://extensions，开启右上角「开发者模式」，把访达中的 extension 文件夹拖进去。"
+                .into(),
+        ));
+        if outdated {
+            load = load.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(p.red))
+                    .child("请在 chrome://extensions 点重新加载"),
+            );
+        }
+        if let Some(err) = self.extension.error.clone() {
+            load = load.child(div().text_xs().text_color(rgb(p.red)).child(err));
+        }
+        let mut actions = div().flex().flex_row().gap_2();
+        if self.extension.dir.is_some() {
+            actions =
+                actions.child(self.chip("onb-reveal", "在访达中显示", Self::reveal_extension, cx));
+        }
+        load = load.child(actions.child(self.chip(
+            "onb-copy",
+            if copied {
+                "已复制 chrome://extensions"
+            } else {
+                "复制 chrome://extensions"
+            },
+            Self::copy_extensions_url,
+            cx,
+        )));
+
+        let exit = |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .flex_1()
+                .h(px(36.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_lg()
+                .border_1()
+                .border_color(rgb(p.border))
+                .bg(rgb(p.card))
+                .text_sm()
+                .text_color(rgb(p.text_dim))
+                .cursor_pointer()
+                .hover(|el| el.border_color(rgb(p.teal)).text_color(rgb(p.teal_dark)))
+                .child(label)
+        };
+
+        let mut panel = div()
+            .w_full()
+            .max_w(px(560.))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(
                         div()
-                            .id("onb-skip")
-                            .w_full()
-                            .h(px(40.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_lg()
-                            .border_1()
-                            .border_color(rgb(BORDER))
-                            .bg(rgb(CARD))
-                            .text_sm()
-                            .text_color(rgb(TEXT_DIM))
-                            .cursor_pointer()
-                            .hover(|el| el.border_color(rgb(TEAL)).text_color(rgb(TEAL_DARK)))
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.dismiss_onboarding(cx);
-                            }))
-                            .child("暂不下载，进入应用稍后按需下载"),
+                            .text_size(px(20.))
+                            .font_weight(FontWeight::BOLD)
+                            .child("三步开始使用"),
                     )
-                });
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(p.text_dim))
+                            .child("识别与翻译均在本机离线运行，不会上传你的音视频。"),
+                    ),
+            )
+            .child(card)
+            .child(chrome)
+            .child(load);
+
+        if all_done {
+            panel = panel
+                .child(
+                    div()
+                        .text_center()
+                        .text_color(rgb(p.teal_dark))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("打开任意视频即可"),
+                )
+                .child(
+                    div()
+                        .id("onb-done")
+                        .w_full()
+                        .h(px(36.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_lg()
+                        .bg(rgb(p.teal_button))
+                        .text_color(rgb(p.on_teal))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .hover(|el| el.bg(rgb(p.teal_button_hover)))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.dismiss_onboarding(cx);
+                        }))
+                        .child("完成，开始使用"),
+                );
+        } else if !downloading {
+            panel = panel.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_3()
+                    .child(exit("onb-later", "稍后再说").on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            this.postpone_onboarding(cx);
+                        },
+                    )))
+                    .child(exit("onb-local", "只处理本地文件").on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            this.dismiss_onboarding(cx);
+                        },
+                    ))),
+            );
         }
 
         panel.child(
@@ -1072,7 +1510,7 @@ impl AppView {
                 .flex_col()
                 .gap_1()
                 .text_xs()
-                .text_color(rgb(TEXT_FAINT))
+                .text_color(rgb(p.text_faint))
                 .child(format!(
                     "缓存目录（与 Hugging Face 共享）：{}",
                     tr_core::model_cache_dir().display()
@@ -1081,7 +1519,48 @@ impl AppView {
         )
     }
 
-    fn header() -> Div {
+    fn header(&self, cx: &mut Context<Self>) -> Div {
+        let p = self.palette(cx);
+        let mut theme_seg = div()
+            .flex()
+            .flex_row()
+            .gap_1()
+            .p_1()
+            .rounded_md()
+            .bg(rgb(p.seg_bg));
+        for (idx, (mode, label)) in [
+            (ThemeMode::System, "跟随系统"),
+            (ThemeMode::Light, "浅色"),
+            (ThemeMode::Dark, "深色"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let selected = self.theme == mode;
+            theme_seg = theme_seg.child(
+                div()
+                    .id(("theme-seg", idx))
+                    .px_2p5()
+                    .py_1()
+                    .rounded_sm()
+                    .text_xs()
+                    .cursor_pointer()
+                    .when(selected, |el| {
+                        el.bg(rgb(p.card))
+                            .shadow_sm()
+                            .text_color(rgb(p.teal))
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(!selected, |el| {
+                        el.text_color(rgb(p.text_dim))
+                            .hover(|el| el.bg(rgb(p.seg_hover)))
+                    })
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.set_theme(mode, cx);
+                    }))
+                    .child(label),
+            );
+        }
         div()
             .flex()
             .flex_row()
@@ -1094,10 +1573,10 @@ impl AppView {
                     .items_center()
                     .justify_center()
                     .rounded_lg()
-                    .bg(rgb(TEAL))
+                    .bg(rgb(p.teal_button))
                     .text_size(px(18.))
                     .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(0xFFFFFF))
+                    .text_color(rgb(p.on_teal))
                     .child("E"),
             )
             .child(
@@ -1113,20 +1592,23 @@ impl AppView {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(TEXT_FAINT))
+                            .text_color(rgb(p.text_faint))
                             .child("本地视频字幕 · 识别与翻译"),
                     ),
             )
+            .child(div().flex_grow(1.))
+            .child(theme_seg)
     }
 
     fn drop_card(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette(cx);
         let hovering = self.drag_hover;
         let empty = self.queue.items.is_empty();
         let inner = if !empty {
             div()
                 .text_sm()
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(TEAL))
+                .text_color(rgb(p.teal))
                 .child("＋  拖入或点选更多音视频")
         } else {
             div()
@@ -1137,13 +1619,13 @@ impl AppView {
                 .child(
                     div()
                         .text_base()
-                        .text_color(rgb(TEXT))
+                        .text_color(rgb(p.text))
                         .child("拖入一个或多个视频、音频文件"),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(TEXT_DIM))
+                        .text_color(rgb(p.text_dim))
                         .child("支持 mp4、mkv、mov、mp3、wav 等常见格式"),
                 )
                 .child(
@@ -1152,10 +1634,10 @@ impl AppView {
                         .px_4()
                         .py_1p5()
                         .rounded_full()
-                        .bg(rgba(0x0F766E1F))
+                        .bg(rgba(p.teal_tint_strong))
                         .text_sm()
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(TEAL_DARK))
+                        .text_color(rgb(p.teal_dark))
                         .child("浏览文件…"),
                 )
         };
@@ -1172,9 +1654,11 @@ impl AppView {
             .border_2()
             .border_dashed()
             .when(hovering, |el| {
-                el.border_color(rgb(TEAL)).bg(rgba(0x0F766E14))
+                el.border_color(rgb(p.teal)).bg(rgba(p.teal_tint))
             })
-            .when(!hovering, |el| el.border_color(rgb(0xDAD3C5)).bg(rgb(CARD)))
+            .when(!hovering, |el| {
+                el.border_color(rgb(p.drop_border)).bg(rgb(p.card))
+            })
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                 this.drag_hover = *hovered;
                 cx.notify();
@@ -1186,6 +1670,7 @@ impl AppView {
     }
 
     fn lang_col(&mut self, which: Which, cx: &mut Context<Self>) -> Div {
+        let p = self.palette(cx);
         let label = match which {
             Which::Source => "视频语言",
             Which::Target => "字幕语言",
@@ -1195,11 +1680,12 @@ impl AppView {
             .flex_col()
             .gap_1p5()
             .flex_1()
-            .child(div().text_sm().text_color(rgb(LABEL)).child(label))
+            .child(div().text_sm().text_color(rgb(p.label)).child(label))
             .child(self.dropdown(which, cx))
     }
 
     fn dropdown(&mut self, which: Which, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette(cx);
         let (entries, current, id) = match which {
             Which::Source => (SOURCES, self.source, "src"),
             Which::Target => (TARGETS, self.target, "tgt"),
@@ -1221,12 +1707,12 @@ impl AppView {
             .px_3()
             .py_2()
             .rounded_md()
-            .bg(rgb(CARD))
+            .bg(rgb(p.card))
             .border_1()
-            .when(open, |el| el.border_color(rgb(TEAL)))
+            .when(open, |el| el.border_color(rgb(p.teal)))
             .when(!open, |el| {
-                el.border_color(rgb(BORDER))
-                    .hover(|el| el.border_color(rgb(0x9DB8B2)))
+                el.border_color(rgb(p.border))
+                    .hover(|el| el.border_color(rgb(p.teal_border_hover)))
             })
             .text_sm()
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -1245,7 +1731,7 @@ impl AppView {
                 cx.notify();
             }))
             .child(label)
-            .child(div().text_xs().text_color(rgb(TEXT_DIM)).child(if open {
+            .child(div().text_xs().text_color(rgb(p.text_dim)).child(if open {
                 "⌃"
             } else {
                 "⌄"
@@ -1264,9 +1750,9 @@ impl AppView {
                                 .max_h(px(300.))
                                 .w(px(240.))
                                 .p_1()
-                                .bg(rgb(CARD))
+                                .bg(rgb(p.card))
                                 .border_1()
-                                .border_color(rgb(0xD9D2C4))
+                                .border_color(rgb(p.menu_border))
                                 .rounded_md()
                                 .shadow_lg()
                                 .on_mouse_down_out(cx.listener(|this, _, _, cx| {
@@ -1284,13 +1770,13 @@ impl AppView {
                                         .rounded_sm()
                                         .text_sm()
                                         .when(selected, |el| {
-                                            el.bg(rgb(TEAL_SOFT))
-                                                .text_color(rgb(TEAL_DARK))
+                                            el.bg(rgb(p.teal_soft))
+                                                .text_color(rgb(p.teal_dark))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                         })
                                         .when(!selected, |el| {
-                                            el.text_color(rgb(TEXT))
-                                                .hover(|el| el.bg(rgb(0xF3F0E9)))
+                                            el.text_color(rgb(p.text))
+                                                .hover(|el| el.bg(rgb(p.hover_bg)))
                                         })
                                         .on_click(cx.listener(
                                             move |this, _: &ClickEvent, _, cx| {
@@ -1310,13 +1796,13 @@ impl AppView {
         trigger
     }
 
-    fn control_col(label: &'static str, control: impl IntoElement) -> Div {
+    fn control_col(p: Palette, label: &'static str, control: impl IntoElement) -> Div {
         div()
             .flex()
             .flex_col()
             .gap_1p5()
             .flex_1()
-            .child(div().text_sm().text_color(rgb(LABEL)).child(label))
+            .child(div().text_sm().text_color(rgb(p.label)).child(label))
             .child(control)
     }
 
@@ -1328,13 +1814,14 @@ impl AppView {
         on_pick: fn(&mut Self, usize, &mut Context<Self>),
         cx: &mut Context<Self>,
     ) -> Div {
+        let p = self.palette(cx);
         let mut row = div()
             .flex()
             .flex_row()
             .gap_1()
             .p_1()
             .rounded_md()
-            .bg(rgb(0xEDE8DF));
+            .bg(rgb(p.seg_bg));
         for (i, label) in labels.iter().enumerate() {
             let selected = i == selected;
             let pick = on_pick;
@@ -1347,14 +1834,14 @@ impl AppView {
                     .rounded_sm()
                     .text_sm()
                     .when(selected, |el| {
-                        el.bg(rgb(CARD))
+                        el.bg(rgb(p.card))
                             .shadow_sm()
-                            .text_color(rgb(TEAL))
+                            .text_color(rgb(p.teal))
                             .font_weight(FontWeight::SEMIBOLD)
                     })
                     .when(!selected, |el| {
-                        el.text_color(rgb(TEXT_DIM))
-                            .hover(|el| el.bg(rgb(0xF4F1EA)))
+                        el.text_color(rgb(p.text_dim))
+                            .hover(|el| el.bg(rgb(p.seg_hover)))
                     })
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         if this.queue.running().is_some() {
@@ -1376,17 +1863,18 @@ impl AppView {
         action: fn(&mut Self, &mut Context<Self>),
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let p = self.palette(cx);
         div()
             .id(id)
             .px(px(10.))
             .py_1()
             .rounded_md()
-            .bg(rgb(CARD))
+            .bg(rgb(p.card))
             .border_1()
-            .border_color(rgb(0xDDD6C9))
+            .border_color(rgb(p.chip_border))
             .text_xs()
-            .text_color(rgb(TEAL))
-            .hover(|el| el.border_color(rgb(TEAL)))
+            .text_color(rgb(p.teal))
+            .hover(|el| el.border_color(rgb(p.teal)))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 if this.queue.running().is_some() {
                     return;
@@ -1405,6 +1893,7 @@ impl AppView {
         on_reset: fn(&mut Self, &mut Context<Self>),
         cx: &mut Context<Self>,
     ) -> Div {
+        let p = self.palette(cx);
         let mut row = div()
             .flex()
             .flex_row()
@@ -1415,7 +1904,7 @@ impl AppView {
                     .w(px(64.))
                     .flex_shrink_0()
                     .text_sm()
-                    .text_color(rgb(LABEL))
+                    .text_color(rgb(p.label))
                     .child(label),
             )
             .child(
@@ -1424,8 +1913,8 @@ impl AppView {
                     .min_w(px(0.))
                     .truncate()
                     .text_sm()
-                    .when(is_custom, |el| el.text_color(rgb(TEAL_DARK)))
-                    .when(!is_custom, |el| el.text_color(rgb(TEXT_DIM)))
+                    .when(is_custom, |el| el.text_color(rgb(p.teal_dark)))
+                    .when(!is_custom, |el| el.text_color(rgb(p.text_dim)))
                     .child(value),
             )
             .child(self.chip(id, "选择…", on_pick, cx));
@@ -1436,6 +1925,7 @@ impl AppView {
     }
 
     fn advanced(&mut self, cx: &mut Context<Self>) -> Div {
+        let p = self.palette(cx);
         let expanded = self.advanced;
         let mut section = div().flex().flex_col().gap_2().child(
             div()
@@ -1453,14 +1943,14 @@ impl AppView {
                     div()
                         .text_sm()
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(TEAL))
+                        .text_color(rgb(p.teal))
                         .child(if expanded {
                             "收起高级设置"
                         } else {
                             "高级设置"
                         }),
                 )
-                .child(div().flex_grow(1.).h(px(1.)).bg(rgb(BORDER))),
+                .child(div().flex_grow(1.).h(px(1.)).bg(rgb(p.border))),
         );
         if expanded {
             let automatic = self.auto_asr_concurrency();
@@ -1473,6 +1963,7 @@ impl AppView {
             };
             section = section
                 .child(Self::control_col(
+                    p,
                     "识别并发",
                     self.segmented(
                         "asr-concurrency-seg",
@@ -1485,7 +1976,7 @@ impl AppView {
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(TEXT_FAINT))
+                        .text_color(rgb(p.text_faint))
                         .child(concurrency_hint),
                 )
                 .child(self.asr_choice_control(cx))
@@ -1520,13 +2011,13 @@ impl AppView {
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(rgb(TEXT_FAINT))
+                                .text_color(rgb(p.text_faint))
                                 .child("需要提前下载默认模型？"),
                         )
                         .child(self.chip(
                             "models-download",
                             "下载默认模型",
-                            Self::open_model_download,
+                            Self::open_onboarding,
                             cx,
                         )),
                 )
@@ -1544,7 +2035,7 @@ impl AppView {
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(TEXT_FAINT))
+                        .text_color(rgb(p.text_faint))
                         .child(DOWNLOAD_HINT),
                 )
                 .child(self.browser_section(cx));
@@ -1553,6 +2044,7 @@ impl AppView {
     }
 
     fn action(&mut self, cx: &mut Context<Self>) -> Div {
+        let p = self.palette(cx);
         if self.queue.is_running() {
             let running = self.queue.running_count();
             let remaining = self.queue.pending();
@@ -1593,8 +2085,8 @@ impl AppView {
             return div()
                 .rounded_lg()
                 .py_3()
-                .bg(rgb(TEAL_SOFT))
-                .text_color(rgb(TEAL_DARK))
+                .bg(rgb(p.teal_soft))
+                .text_color(rgb(p.teal_dark))
                 .text_center()
                 .child(summary);
         }
@@ -1610,12 +2102,12 @@ impl AppView {
                 .text_size(px(15.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .when(enabled, |el| {
-                    el.bg(rgb(TEAL))
-                        .text_color(rgb(0xFFFFFF))
-                        .hover(|el| el.bg(rgb(TEAL_DARK)))
+                    el.bg(rgb(p.teal_button))
+                        .text_color(rgb(p.on_teal))
+                        .hover(|el| el.bg(rgb(p.teal_button_hover)))
                 })
                 .when(!enabled, |el| {
-                    el.bg(rgb(0xDCD6CA)).text_color(rgb(0x655E54))
+                    el.bg(rgb(p.disabled_bg)).text_color(rgb(p.disabled_text))
                 })
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.start(cx);
@@ -1629,6 +2121,7 @@ impl AppView {
     }
 
     fn progress_panel(&mut self, title: String, cx: &mut Context<Self>) -> Div {
+        let p = self.palette(cx);
         let progress = self.queue.batch_progress();
         let pct = (progress * 100.).round() as u32;
         let cancel_requested = self.cancel_requested;
@@ -1646,9 +2139,9 @@ impl AppView {
             .gap_2()
             .p_4()
             .rounded_lg()
-            .bg(rgb(CARD))
+            .bg(rgb(p.card))
             .border_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(p.border))
             .child(
                 div()
                     .flex()
@@ -1660,7 +2153,7 @@ impl AppView {
                     .child(
                         div()
                             .text_sm()
-                            .text_color(rgb(TEAL))
+                            .text_color(rgb(p.teal))
                             .child(format!("{pct}%")),
                     ),
             )
@@ -1669,7 +2162,7 @@ impl AppView {
                     .w_full()
                     .h(px(6.))
                     .rounded_full()
-                    .bg(rgb(TRACK))
+                    .bg(rgb(p.track))
                     .flex()
                     .items_center()
                     .child(
@@ -1677,7 +2170,7 @@ impl AppView {
                             .h_full()
                             .w(relative(progress))
                             .rounded_full()
-                            .bg(rgb(TEAL)),
+                            .bg(rgb(p.teal)),
                     ),
             )
             .child(
@@ -1689,7 +2182,7 @@ impl AppView {
                     .child(
                         div()
                             .text_sm()
-                            .text_color(rgb(TEXT_DIM))
+                            .text_color(rgb(p.text_dim))
                             .truncate()
                             .child(stage),
                     )
@@ -1699,12 +2192,12 @@ impl AppView {
                             .px_4()
                             .py_1p5()
                             .rounded_md()
-                            .bg(rgb(CARD))
+                            .bg(rgb(p.card))
                             .border_1()
-                            .border_color(rgb(0xD6CFC1))
+                            .border_color(rgb(p.chip_border))
                             .text_sm()
-                            .text_color(rgb(TEXT_DIM))
-                            .hover(|el| el.border_color(rgb(RED)).text_color(rgb(RED)))
+                            .text_color(rgb(p.text_dim))
+                            .hover(|el| el.border_color(rgb(p.red)).text_color(rgb(p.red)))
                             .when(cancel_requested, |el| el.opacity(0.6))
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.cancel_job(cx);
@@ -1719,16 +2212,17 @@ impl AppView {
     }
 
     fn notice_panel(&self, text: String, cx: &mut Context<Self>) -> Div {
+        let p = self.palette(cx);
         div()
             .rounded_lg()
             .border_1()
-            .border_color(rgb(RED_BORDER))
-            .bg(rgb(RED_SOFT))
+            .border_color(rgb(p.red_border))
+            .bg(rgb(p.red_soft))
             .p_3()
             .flex()
             .items_start()
             .gap_2()
-            .text_color(rgb(RED))
+            .text_color(rgb(p.red))
             .text_sm()
             .child(div().flex_1().min_w(px(0.)).child(text))
             .child(
@@ -1746,6 +2240,7 @@ impl AppView {
 
 impl Render for AppView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette(cx);
         let running = self.queue.running().is_some();
         let onb = self.onboarding.is_some();
         let mode_idx = match self.mode {
@@ -1759,7 +2254,12 @@ impl Render for AppView {
             Format::Txt => 2,
         };
         let content = if onb {
+            // Scrolls so the exits stay reachable in a small window.
             div()
+                .id("onb-scroll")
+                .overflow_y_scroll()
+                .flex_grow(1.)
+                .min_h(px(0.))
                 .w_full()
                 .flex()
                 .flex_col()
@@ -1769,12 +2269,13 @@ impl Render for AppView {
                         .w_full()
                         .max_w(px(640.))
                         .px_8()
-                        .py_5()
+                        .py_3()
+                        .flex_none()
                         .flex()
                         .flex_col()
                         .items_center()
-                        .gap_4()
-                        .child(Self::header())
+                        .gap_2()
+                        .child(self.header(cx))
                         .child(self.onboarding_view(cx)),
                 )
                 .into_any_element()
@@ -1797,7 +2298,7 @@ impl Render for AppView {
                         .flex()
                         .flex_col()
                         .gap_4()
-                        .child(Self::header())
+                        .child(self.header(cx))
                         .child(self.drop_card(cx))
                         .when(!self.queue.items.is_empty(), |el| {
                             el.child(self.queue_panel(cx))
@@ -1819,6 +2320,7 @@ impl Render for AppView {
                                 .flex_row()
                                 .gap_5()
                                 .child(Self::control_col(
+                                    p,
                                     "字幕内容",
                                     self.segmented(
                                         "mode-seg",
@@ -1829,6 +2331,7 @@ impl Render for AppView {
                                     ),
                                 ))
                                 .child(Self::control_col(
+                                    p,
                                     "输出格式",
                                     self.segmented(
                                         "format-seg",
@@ -1848,7 +2351,7 @@ impl Render for AppView {
                                 .pt_2()
                                 .text_center()
                                 .text_xs()
-                                .text_color(rgb(TEXT_FAINT))
+                                .text_color(rgb(p.text_faint))
                                 .child("EasyTitle v0.1 · 识别与翻译均在本机完成")
                         }),
                 )
@@ -1865,8 +2368,8 @@ impl Render for AppView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(BG))
-            .text_color(rgb(TEXT))
+            .bg(rgb(p.bg))
+            .text_color(rgb(p.text))
             .text_size(px(14.))
             .on_click(cx.listener(|this, _: &ClickEvent, _, _| {
                 this.menu_close_guard = false;
@@ -2162,6 +2665,9 @@ fn main() {
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(|cx: &mut App| {
             let bounds = Bounds::centered(None, size(px(680.), px(740.)), cx);
+            let theme_path = tr_core::data_dir().join("ui-settings.json");
+            let theme = load_theme(&theme_path);
+            cx.set_window_appearance(theme.appearance());
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -2172,9 +2678,56 @@ fn main() {
                     window_min_size: Some(size(px(660.), px(620.))),
                     ..Default::default()
                 },
-                |_, cx| cx.new(|_| AppView::new()),
+                move |window, cx| {
+                    let theme_path = theme_path.clone();
+                    cx.new(|cx| AppView::new(theme, theme_path, window, cx))
+                },
             )
             .detach_and_log_err(cx);
             cx.activate(true);
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn theme_mode_defaults_to_system_and_persists() {
+        let dir = std::env::temp_dir().join(format!("easytitle-theme-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("ui-settings.json");
+        assert_eq!(load_theme(&path), ThemeMode::System);
+        assert_eq!(load_theme(&path).appearance(), None);
+
+        save_theme(&path, ThemeMode::Dark).unwrap();
+        assert_eq!(load_theme(&path), ThemeMode::Dark);
+        assert_eq!(
+            ThemeMode::Dark.appearance(),
+            Some(gpui::WindowAppearance::Dark)
+        );
+
+        save_theme(&path, ThemeMode::Light).unwrap();
+        assert_eq!(load_theme(&path), ThemeMode::Light);
+        assert_eq!(
+            ThemeMode::Light.appearance(),
+            Some(gpui::WindowAppearance::Light)
+        );
+
+        save_theme(&path, ThemeMode::System).unwrap();
+        assert_eq!(load_theme(&path), ThemeMode::System);
+        assert_eq!(load_theme(&path).appearance(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn palette_follows_mode_and_system() {
+        use gpui::WindowAppearance as W;
+        assert_eq!(palette(ThemeMode::System, W::Light), LIGHT_PALETTE);
+        assert_eq!(palette(ThemeMode::System, W::VibrantDark), DARK_PALETTE);
+        assert_eq!(palette(ThemeMode::Dark, W::Light), DARK_PALETTE);
+        assert_eq!(palette(ThemeMode::Light, W::Dark), LIGHT_PALETTE);
+        assert_ne!(DARK_PALETTE.bg, LIGHT_PALETTE.bg);
+        assert_ne!(DARK_PALETTE.text, LIGHT_PALETTE.text);
+    }
 }

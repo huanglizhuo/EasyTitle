@@ -49,6 +49,13 @@ const SENTENCE_CUES: usize = 8;
 const SENTENCE_CHARS: usize = 200;
 /// Older sentences say nothing about the current one.
 const BACKGROUND_MS: i64 = 30_000;
+/// A whole film of given cues is translated only this close to the playhead.
+const TRANSLATE_WINDOW_MS: i64 = 5 * 60_000;
+/// Given cues go back in pieces: every translated sentence sends its piece
+/// again, and Chrome takes 1 MiB a message. The byte limit counts cue text
+/// before escaping and translation, which can each about double it.
+const PIECE_MS: i64 = 60_000;
+const PIECE_BYTES: usize = 128 * 1024;
 
 static IDS: AtomicU64 = AtomicU64::new(1);
 
@@ -120,6 +127,7 @@ pub struct Options {
     pub translate: bool,
     pub asr: AsrChoice,
     pub duration_ms: Option<f64>,
+    pub live: bool,
 }
 
 pub struct Session {
@@ -134,11 +142,15 @@ pub struct Session {
     published: Vec<(i64, i64)>,
     /// Audio whose cues are on screen or that will never have any.
     ready: Ranges,
+    /// Audio the extension brought cues for (samples).
+    given: Ranges,
     translator: Sender<Work>,
     translating: Option<Translating>,
     translator_gone: bool,
     behind: bool,
     behind_since: Option<Instant>,
+    /// Follow-live: never "behind", and no chunk waits longer than a first one.
+    live: bool,
     /// Video length in samples.
     duration: Option<i64>,
     ffmpeg: PathBuf,
@@ -188,11 +200,13 @@ impl Session {
             entries: Vec::new(),
             published: Vec::new(),
             ready: Ranges::default(),
+            given: Ranges::default(),
             translator,
             translating: None,
             translator_gone: false,
             behind: false,
             behind_since: None,
+            live: options.live,
             duration: options.duration_ms.map(|ms| ms as i64 * PER_MS),
             ffmpeg,
             data_dir,
@@ -432,7 +446,9 @@ impl Session {
     }
 
     fn ended(&self, end: i64) -> bool {
-        self.duration.is_some_and(|d| end >= d - SEC / 2)
+        // A recorded video may still be loading: the length it had when the
+        // session began would cut every later second off on its own.
+        !self.live && self.duration.is_some_and(|d| end >= d - SEC / 2)
     }
 
     /// Nearest to the playhead first: forward, then backfill. Returns the
@@ -461,7 +477,7 @@ impl Session {
             let continues = Self::next_to(&self.store.processed.0, start, |r| r.1);
             let limits = match held {
                 Some(held) => chunk::carried(held as usize),
-                None if continues => chunk::NORMAL,
+                None if continues && !self.live => chunk::NORMAL,
                 None => chunk::FIRST,
             };
             let close = at >= start - 5 * SEC && at <= end + 5 * SEC;
@@ -544,6 +560,15 @@ impl Session {
         let mut job = self.job.take().unwrap();
         if let Some(thread) = job.thread.take() {
             let _ = thread.join();
+        }
+        // Cues were given for all of it while it ran.
+        if self
+            .given
+            .0
+            .iter()
+            .any(|r| r.0 <= job.start && job.end <= r.1)
+        {
+            return;
         }
         eprintln!(
             "recognition of {:.1} s at {:.1} s took {:.1} s",
@@ -657,7 +682,7 @@ impl Session {
 
         let (from, to) = (start / PER_MS, publish / PER_MS);
         if to > from {
-            let lines = cues
+            let lines: Vec<Line> = cues
                 .into_iter()
                 .filter_map(|cue| {
                     let begin = from.saturating_add(cue.start_ms.min(1 << 40) as i64);
@@ -670,7 +695,20 @@ impl Session {
                     })
                 })
                 .collect();
-            self.publish(from, to, lines, language, out);
+            // What was given while this ran stays as given.
+            let mut parts = vec![(from, to)];
+            for &(a, b) in &self.given.0 {
+                let (a, b) = (a / PER_MS, b / PER_MS);
+                parts = parts
+                    .iter()
+                    .flat_map(|&(x, y)| [(x, y.min(a)), (x.max(b), y)])
+                    .filter(|p| p.0 < p.1)
+                    .collect();
+            }
+            for (a, b) in parts {
+                let own = lines.iter().filter(|l| (a..b).contains(&l.start_ms));
+                self.publish(a, b, own.cloned().collect(), language, out);
+            }
         }
         self.ready.insert(start, commit.max(publish));
         self.store.remove(start, commit);
@@ -679,6 +717,82 @@ impl Session {
             Some(held) => self.carry = Some((held, end - held)),
             None if self.carry.is_some_and(|c| c.0 == start) => self.carry = None,
             None => {}
+        }
+    }
+
+    /// Cues for `from..to` ms that need no recognition. Lines without a
+    /// translation are translated like any other.
+    pub fn provided(
+        &mut self,
+        from: i64,
+        to: i64,
+        mut lines: Vec<Line>,
+        language: Option<&'static str>,
+        out: &mut Vec<Outgoing>,
+    ) {
+        let (start, end) = (from * PER_MS, to * PER_MS);
+        // A job reaching outside the range is still wanted.
+        if let Some(job) = &self.job
+            && start <= job.start
+            && job.end <= end
+        {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+        self.carry = self.carry.filter(|c| !(start..end).contains(&c.0));
+        self.given.insert(start, end);
+        self.ready.insert(start, end);
+        self.store.processed.insert(start, end);
+        self.store.remove(start, end);
+        self.heard = true;
+
+        let language = language.unwrap_or_else(|| {
+            let cues: Vec<Cue> = lines
+                .iter()
+                .map(|l| Cue {
+                    start_ms: 0,
+                    end_ms: 0,
+                    text: l.text.clone(),
+                    translation: None,
+                })
+                .collect();
+            tr_core::detect_lang(&cues)
+        });
+        if self.source == "auto" && language != "auto" {
+            self.locked_language = Some(language);
+        }
+
+        lines.sort_by_key(|l| l.start_ms);
+        let size = |l: &Line| 64 + l.text.len() + l.translation.as_ref().map_or(0, String::len);
+        let mut lines = lines.into_iter().peekable();
+        let mut at = from;
+        while at < to {
+            let mut stop = to.min(at + PIECE_MS);
+            let (mut piece, mut bytes) = (Vec::new(), 0);
+            while let Some(first) = lines.next_if(|l| l.start_ms < stop) {
+                // Cues that start together cannot be in different pieces.
+                let begin = first.start_ms;
+                let mut group = vec![first];
+                group.extend(std::iter::from_fn(|| {
+                    lines.next_if(|l| l.start_ms == begin)
+                }));
+                if bytes > 0 && bytes + group.iter().map(size).sum::<usize>() > PIECE_BYTES {
+                    // This group opens the next piece.
+                    stop = begin;
+                    let rest: Vec<Line> = group.into_iter().chain(lines).collect();
+                    lines = rest.into_iter().peekable();
+                    break;
+                }
+                // ponytail: of more cues at one millisecond than fit a
+                // message, the rest are dropped; no real track does that.
+                for line in group {
+                    if bytes + size(&line) <= PIECE_BYTES {
+                        bytes += size(&line);
+                        piece.push(line);
+                    }
+                }
+            }
+            self.publish(at, stop, piece, language, out);
+            at = stop;
         }
     }
 
@@ -761,7 +875,9 @@ impl Session {
                 let same = old.iter().find(|o| {
                     o.line.text == line.text && (o.line.start_ms - line.start_ms).abs() <= 200
                 });
-                line.translation = same.and_then(|o| o.line.translation.clone());
+                line.translation = line
+                    .translation
+                    .or_else(|| same.and_then(|o| o.line.translation.clone()));
                 Entry {
                     line,
                     language,
@@ -809,14 +925,16 @@ impl Session {
             return;
         }
         let sentences = self.sentences();
+        let at = self.playhead() / PER_MS;
         let wanted = |s: &std::ops::Range<usize>| {
             let entries = &self.entries[s.clone()];
             entries[0].language != self.target
+                && entries[entries.len() - 1].line.end_ms >= at - TRANSLATE_WINDOW_MS
+                && entries[0].line.start_ms <= at + TRANSLATE_WINDOW_MS
                 && entries
                     .iter()
                     .any(|e| e.line.translation.is_none() && !e.failed)
         };
-        let at = self.playhead() / PER_MS;
         let ahead = |s: &std::ops::Range<usize>| self.entries[s.end - 1].line.end_ms >= at;
         let Some(index) = (0..sentences.len())
             .find(|&i| ahead(&sentences[i]) && wanted(&sentences[i]))
@@ -926,7 +1044,7 @@ impl Session {
         if let Some(duration) = self.duration {
             until = until.min(duration - SEC / 2);
         }
-        if until <= at || self.ready_at(at).is_some_and(|r| r.1 >= until) {
+        if self.live || until <= at || self.ready_at(at).is_some_and(|r| r.1 >= until) {
             (self.behind, self.behind_since) = (false, None);
         } else if self.playback.paused {
             self.behind_since = None;

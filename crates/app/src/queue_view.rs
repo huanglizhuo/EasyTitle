@@ -2,6 +2,7 @@ use super::*;
 
 impl AppView {
     pub(super) fn queue_panel(&self, cx: &mut Context<Self>) -> Div {
+        let p = self.palette(cx);
         let n = self.queue.items.len();
         div()
             .w_full()
@@ -10,11 +11,11 @@ impl AppView {
             .min_w(px(0.))
             .rounded_md()
             .border_1()
-            .bg(rgb(CARD))
-            .border_color(rgb(BORDER))
+            .bg(rgb(p.card))
+            .border_color(rgb(p.border))
             .p_2()
             .text_size(px(12.))
-            .text_color(rgb(TEXT))
+            .text_color(rgb(p.text))
             .child(
                 div()
                     .flex()
@@ -22,11 +23,11 @@ impl AppView {
                     .gap_2()
                     .pb_1()
                     .border_b_1()
-                    .border_color(rgb(BORDER))
+                    .border_color(rgb(p.border))
                     .child(
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT))
+                            .text_color(rgb(p.text))
                             .child(format!("任务队列 · {n}")),
                     )
                     .child(div().flex_grow(1.))
@@ -40,8 +41,8 @@ impl AppView {
                                 div()
                                     .id("queue-clear-finished")
                                     .cursor_pointer()
-                                    .text_color(rgb(TEAL))
-                                    .hover(|h| h.text_color(rgb(TEAL_DARK)))
+                                    .text_color(rgb(p.teal))
+                                    .hover(|h| h.text_color(rgb(p.teal_dark)))
                                     .child("清除已完成")
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.clear_finished(cx);
@@ -54,8 +55,8 @@ impl AppView {
                             div()
                                 .id("queue-clear-all")
                                 .cursor_pointer()
-                                .text_color(rgb(RED))
-                                .hover(|h| h.text_color(rgb(TEXT_DIM)))
+                                .text_color(rgb(p.red))
+                                .hover(|h| h.text_color(rgb(p.text_dim)))
                                 .child("清空队列")
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.clear_queue(cx);
@@ -83,14 +84,15 @@ impl AppView {
     }
 
     fn queue_row(&self, item: &Item, idx: usize, cx: &mut Context<Self>) -> Div {
+        let p = self.palette(cx);
         let id = item.id;
         let is_running = item.status == Status::Running;
         let (status_label, status_color) = match &item.status {
-            Status::Pending => ("等待中", TEXT_DIM),
-            Status::Running => ("进行中", TEAL),
-            Status::Done(_) => ("已完成", TEAL),
-            Status::Failed(_) => ("失败", RED),
-            Status::Cancelled => ("已取消", TEXT_DIM),
+            Status::Pending => ("等待中", p.text_dim),
+            Status::Running => ("进行中", p.teal),
+            Status::Done(_) => ("已完成", p.teal),
+            Status::Failed(_) => ("失败", p.red),
+            Status::Cancelled => ("已取消", p.text_dim),
         };
         let name = file_label(Some(&item.input), "");
         div()
@@ -103,13 +105,13 @@ impl AppView {
             .py_1()
             .rounded_sm()
             .when(is_running, |r| {
-                r.bg(rgb(TEAL_SOFT))
+                r.bg(rgb(p.teal_soft))
                     .border_1()
-                    .border_color(rgb(TEAL_BORDER))
+                    .border_color(rgb(p.teal_border))
             })
             .child(
                 div()
-                    .text_color(rgb(TEXT_DIM))
+                    .text_color(rgb(p.text_dim))
                     .min_w(px(16.))
                     .child(format!("{}", idx + 1)),
             )
@@ -118,7 +120,7 @@ impl AppView {
                     .flex_1()
                     .min_w(px(0.))
                     .truncate()
-                    .text_color(rgb(if is_running { TEXT } else { TEXT_DIM }))
+                    .text_color(rgb(if is_running { p.text } else { p.text_dim }))
                     .child(name),
             )
             .when(is_running, |r| {
@@ -126,7 +128,7 @@ impl AppView {
                     div()
                         .flex_none()
                         .min_w(px(80.))
-                        .text_color(rgb(TEAL))
+                        .text_color(rgb(p.teal))
                         .truncate()
                         .child(format!(
                             "{:.0}% · {}",
@@ -158,7 +160,7 @@ impl AppView {
                             div()
                                 .id(("queue-reveal", id))
                                 .cursor_pointer()
-                                .text_color(rgb(TEAL))
+                                .text_color(rgb(p.teal))
                                 .child("显示文件")
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, _| {
                                     this.reveal_item(id);
@@ -172,7 +174,7 @@ impl AppView {
                                 div()
                                     .id(("queue-retry", id))
                                     .cursor_pointer()
-                                    .text_color(rgb(TEAL))
+                                    .text_color(rgb(p.teal))
                                     .child("重新排队")
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         this.retry_item(id, cx);
@@ -185,7 +187,7 @@ impl AppView {
                             div()
                                 .id(("queue-error", id))
                                 .cursor_pointer()
-                                .text_color(rgb(RED))
+                                .text_color(rgb(p.red))
                                 .child("详情")
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     this.show_error(id, cx);
@@ -197,8 +199,8 @@ impl AppView {
                             div()
                                 .id(("queue-remove", id))
                                 .cursor_pointer()
-                                .text_color(rgb(TEXT_DIM))
-                                .hover(|h| h.text_color(rgb(RED)))
+                                .text_color(rgb(p.text_dim))
+                                .hover(|h| h.text_color(rgb(p.red)))
                                 .child("移除")
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     this.remove_item(id, cx);

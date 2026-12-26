@@ -24,7 +24,7 @@ use std::{
 use anyhow::{Context, Result};
 use models::{Downloads, Model, Models};
 use pipeline::{Options, Recognize, Session};
-use protocol::{HOST_VERSION, Incoming, Outgoing, PROTOCOL, read_frame, write_frame};
+use protocol::{Given, HOST_VERSION, Incoming, Line, Outgoing, PROTOCOL, read_frame, write_frame};
 use tr_core::AsrChoice;
 use translate::Translator;
 
@@ -139,6 +139,13 @@ fn serve(
                         eprintln!("hello: extension {ext_version:?}, protocol {protocol}");
                         version_mismatch = protocol != PROTOCOL;
                         greeted = !version_mismatch;
+                        // Only for the app's setup screen: never holds up subtitles.
+                        if greeted
+                            && let Err(err) =
+                                tr_core::mark_extension_seen(&config.data_dir, &ext_version)
+                        {
+                            eprintln!("cannot mark the extension as seen: {:?}", err.kind());
+                        }
                         out.push(hello_reply(version_mismatch));
                     }
                     Ok(Incoming::Models { action, asr, mode }) if greeted => {
@@ -254,8 +261,52 @@ fn hello_reply(version_mismatch: bool) -> Outgoing {
         Outgoing::Hello {
             protocol: PROTOCOL,
             host_version: HOST_VERSION,
+            features: &["cues"],
         }
     }
+}
+
+const MAX_GIVEN_CUES: usize = 20_000;
+const MAX_GIVEN_CHARS: usize = 2000;
+/// As far as audio is accepted; it also bounds the number of messages sent back.
+const MAX_GIVEN_MS: f64 = 100.0 * 3_600_000.0;
+
+/// The lines of a `cues` message, or `None` if any part of it is invalid.
+/// Blank lines are left out.
+fn given_lines(from: f64, to: f64, cues: Vec<Given>) -> Option<Vec<Line>> {
+    let range = 0.0 <= from && from < to && to <= MAX_GIVEN_MS;
+    if !range || cues.len() > MAX_GIVEN_CUES {
+        return None;
+    }
+    // Control characters would grow sixfold as JSON.
+    let clean = |text: &str| -> Option<String> {
+        (text.chars().count() <= MAX_GIVEN_CHARS).then(|| {
+            text.replace(|c: char| c.is_control() && c != '\n', " ")
+                .trim()
+                .to_owned()
+        })
+    };
+    let mut lines = Vec::new();
+    for cue in cues {
+        let (start, end) = (cue.start_ms, cue.end_ms);
+        if !(end <= MAX_GIVEN_MS && from <= start && start < to && start < end) {
+            return None;
+        }
+        let text = clean(&cue.text)?;
+        let translation = match cue.translation {
+            Some(t) => Some(clean(&t)?).filter(|t| !t.is_empty()),
+            None => None,
+        };
+        if !text.is_empty() {
+            lines.push(Line {
+                start_ms: start as i64,
+                end_ms: (end as i64).max(start as i64 + 1),
+                text,
+                translation,
+            });
+        }
+    }
+    Some(lines)
 }
 
 /// Session messages. Everything in them comes from a web page or is relayed by
@@ -280,6 +331,7 @@ fn handle(
             session: id,
             source,
             duration_ms,
+            live,
             asr,
             target,
             mode,
@@ -309,6 +361,7 @@ fn handle(
                 translate,
                 asr,
                 duration_ms: duration_ms.filter(|&d| time(d) && d > 0.0),
+                live: live == Some(true),
             };
             match Session::new(
                 options,
@@ -388,6 +441,26 @@ fn handle(
                 }
                 _ => bad("invalid media"),
             }
+        }
+        Incoming::Cues {
+            session: id,
+            from,
+            to,
+            language,
+            cues,
+        } => {
+            let Some(current) = session.as_mut().filter(|s| s.id == id) else {
+                return;
+            };
+            let Some(lines) = given_lines(from, to, cues) else {
+                return bad("invalid cues");
+            };
+            // The primary subtag; anything unknown counts as not given.
+            let language = language
+                .as_deref()
+                .and_then(|l| code_of(tr_core::SOURCES, l.split('-').next()?))
+                .filter(|&l| l != "auto");
+            current.provided(from as i64, to.ceil() as i64, lines, language, out);
         }
         Incoming::Playback {
             session: id,
@@ -490,6 +563,33 @@ mod tests {
         replies(&out)
     }
 
+    #[test]
+    fn a_valid_hello_marks_the_extension_as_seen() {
+        let dir = tempfile::tempdir().unwrap();
+        let hello = |message: &str| {
+            let (tx, rx) = mpsc::channel();
+            tx.send(Event::Input(Some(Ok(message.as_bytes().to_vec()))))
+                .unwrap();
+            tx.send(Event::Input(None)).unwrap();
+            let mut config = no_model();
+            config.data_dir = dir.path().into();
+            let mut out = Vec::new();
+            serve(rx, tx, &mut out, false, LONG, &config).unwrap();
+            replies(&out)[0]["type"].clone()
+        };
+        let seen = || tr_core::extension_seen(dir.path());
+
+        // Another protocol, or a version that is not one: nothing is written.
+        hello(r#"{"type":"hello","protocol":2,"extVersion":"0.1.0"}"#);
+        assert_eq!(
+            hello(r#"{"type":"hello","protocol":1,"extVersion":"https://x/?v=1"}"#),
+            "hello"
+        );
+        assert_eq!(seen(), None);
+        assert_eq!(hello(HELLO), "hello");
+        assert_eq!(seen().as_deref(), Some("0.1.0"));
+    }
+
     fn codes(replies: &[Value]) -> Vec<&str> {
         replies
             .iter()
@@ -501,7 +601,7 @@ mod tests {
     fn hello() {
         assert_eq!(
             talk(&[HELLO], false),
-            [json!({"type":"hello","protocol":1,"hostVersion":"0.1.0"})]
+            [json!({"type":"hello","protocol":1,"hostVersion":"0.1.0","features":["cues"]})]
         );
     }
 
@@ -626,6 +726,51 @@ mod tests {
         let mut out = Vec::new();
         serve(rx, tx, &mut out, false, LONG, config).unwrap();
         replies(&out)
+    }
+
+    #[test]
+    fn invalid_cues_are_rejected_whole() {
+        let config = Config {
+            recognizer: |_| Some(Arc::new(|_, _, _| Ok(Vec::new()))),
+            ffmpeg: "/usr/bin/true".into(),
+            data_dir: std::env::temp_dir(),
+            ..no_model()
+        };
+        let start = r#"{"type":"start","session":"s","source":"en","mode":"original"}"#;
+        let good = json!({"startMs":0,"endMs":10,"text":"ok"});
+        let message = |from: Value, to: Value, cues: Value| {
+            json!({"type":"cues","session":"s","from":from,"to":to,"cues":cues}).to_string()
+        };
+        let with = |bad: Value| message(json!(0), json!(1000), json!([good, bad]));
+        let long = "x".repeat(2001);
+        let cue = |start: i64, end: i64| json!({"startMs":start,"endMs":end,"text":"t"});
+        let bad = [
+            message(json!(-1), json!(1000), json!([])),
+            message(json!(5), json!(5), json!([])),
+            message(json!(0), json!(1e11), json!([])),
+            message(json!(0), json!(1000), json!(vec![good.clone(); 20_001])),
+            with(cue(10, 10)),
+            with(cue(1000, 1001)),
+            with(cue(5, 2_000_000_000)),
+            with(json!({"startMs":0,"endMs":10,"text":long})),
+            with(json!({"startMs":0,"endMs":10,"text":"t","translation":long})),
+            with(json!({"startMs":"0","endMs":10,"text":"t"})),
+        ];
+        for bad in &bad {
+            let got = converse(&config, &[start, bad]);
+            assert!(codes(&got).contains(&"BAD_MESSAGE"), "{bad:.200}");
+            assert!(!codes(&got).contains(&"cues"), "{bad:.200}");
+        }
+        // Blank lines go, control characters become spaces.
+        let fine = message(
+            json!(0),
+            json!(1000),
+            json!([{"startMs":0,"endMs":10,"text":"  "},{"startMs":1,"endMs":10,"text":"a\u{1}b","translation":""}]),
+        );
+        let got = converse(&config, &[start, &fine]);
+        let sent = got.iter().find(|r| r["type"] == "cues").unwrap();
+        assert_eq!(sent["cues"], json!([{"startMs":1,"endMs":10,"text":"a b"}]));
+        assert!(!codes(&got).contains(&"BAD_MESSAGE"));
     }
 
     #[test]

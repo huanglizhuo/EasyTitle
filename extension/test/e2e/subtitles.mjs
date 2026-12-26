@@ -163,6 +163,14 @@ const html = (body) =>
   `<!doctype html><meta charset="utf-8"><title>e2e</title><body style="margin:0;background:#222">${body}`;
 const VIDEO = `<video controls style="width:640px;height:360px;display:block"></video>`;
 
+// The first set's sentences as the site's own subtitles, at the times they are spoken.
+const vtt = () =>
+  "WEBVTT\n\n" + SETS.first.map((text, i) => {
+    const time = (s) => `00:${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}.000`;
+    const at = FIRST_AT + i * GAP;
+    return `${time(at)} --> ${time(at + GAP - 1)}\n${text}`;
+  }).join("\n\n") + "\n";
+
 let otherPort;
 function serve(request, response) {
   const url = new URL(request.url, "http://x");
@@ -175,12 +183,19 @@ function serve(request, response) {
   if (kind === "meta") return reply("application/json", JSON.stringify({ mime: media[name].mime, parts: media[name].parts }));
   if (kind === "player.js") return reply("text/javascript", PLAYER);
   if (kind === "boot.js") return reply("text/javascript", BOOT);
+  if (kind === "subs.vtt") return reply("text/vtt", vtt());
   const scripts = `<script src="/player.js"></script><script src="/boot.js"></script>`;
   if (kind === "page") return reply("text/html", html(VIDEO + scripts));
+  // The video names its file directly: there are no buffers to read, its sound is recorded as it plays.
+  if (kind === "file") return reply("text/html", html(VIDEO.replace("<video", `<video src="/media/first-muxed.mp4"`)));
   if (kind === "csp") {
     return reply("text/html", html(VIDEO + scripts), {
       "content-security-policy": "default-src 'none'; script-src 'self'; connect-src 'self'; media-src blob:; style-src 'none'",
     });
+  }
+  if (kind === "subtitled") {
+    const track = `<track kind="subtitles" srclang="en" src="/subs.vtt"></video>`;
+    return reply("text/html", html(VIDEO.replace("</video>", track) + scripts));
   }
   if (kind === "broken") return reply("text/html", html(`<script>${BREAK}</script>` + VIDEO + scripts));
   if (kind === "frame") {
@@ -202,11 +217,19 @@ async function open(name, pageUrl, { frame = false, beforeExtension = false, hea
     ({ targetId } = await browser.send("Target.createTarget", { url: pageUrl }));
     await browser.send("Target.activateTarget", { targetId });
   };
+  const hasMedia = (page) =>
+    until(`${name} page has media`, () => page.evaluate("document.querySelector('video')?.readyState >= 2"));
   const browser = await launch(name, {
     dataDir: path.join(tmp, "data-" + name),
     origin,
     flags: ["--autoplay-policy=no-user-gesture-required", "--window-size=1000,800"],
-    beforeLoad: beforeExtension ? create : undefined,
+    beforeLoad: beforeExtension
+      ? async (browser) => {
+          await create(browser);
+          // Otherwise the page may only open once the extension is there, or load its video behind the panel's tab.
+          await hasMedia(await attach(browser, targetId));
+        }
+      : undefined,
     headed,
     audible,
   });
@@ -216,7 +239,7 @@ async function open(name, pageUrl, { frame = false, beforeExtension = false, hea
   const top = await attach(browser, targetId);
   let page = top;
   if (frame) page = await attach(browser, (await findTarget(browser, "iframe", (u) => u.includes("127.0.0.1"))).targetId);
-  await until(`${name} page has media`, () => page.evaluate("document.querySelector('video')?.readyState >= 2"));
+  await hasMedia(page);
 
   let popup;
   async function popupText() {
@@ -389,6 +412,23 @@ const cases = {
     assert.deepEqual([await running(), await overlays(a.page), await overlays(bPage)], ["", 0, 0], "stays off");
     await a.toggle();
     await onlyIn("A");
+  },
+
+  async "same-origin mp4 file: recorded as it plays, subtitles follow live"() {
+    const tab = await open("file", url("file", {}));
+    await tab.start();
+    await until("recording", () => tab.isolated("Boolean(EasyContent.current()?.recorder)"));
+    await tab.page.evaluate(`${VIDEO_JS}.currentTime = 0`);
+    await tab.isolated(SAMPLER);
+    await tab.page.evaluate(`${VIDEO_JS}.play()`);
+    await tab.says("跟播模式，字幕会晚几秒", 60000);
+    await until("played", () => tab.page.evaluate(`${VIDEO_JS}.currentTime >= 62 || ${VIDEO_JS}.currentTime`), 90000);
+    const late = errors(await tab.isolated("seen"), truth.first.truth);
+    console.log(`  behind the speech: ${late.map((e) => `${e.key} +${e.error}`).join(", ") || "no cues matched"}`);
+    assert.ok(late.length >= 5, `only ${late.length} sentences shown`);
+    for (const e of late) assert.ok(e.error > 0 && e.error <= 15 + GAP, `${e.key} ${e.error} s`);
+    await tab.toggle();
+    await until("nothing left after disabling", async () => (await nothingLeft(tab)) === 0);
   },
 
   async "bilingual: translation arrives under an unmoved original; target and mode changes keep earlier cues"() {
@@ -571,7 +611,36 @@ const cases = {
     await ready(drm, 8);
     await drm.page.evaluate(`${VIDEO_JS}.dispatchEvent(new Event('encrypted'))`);
     await drm.says("版权保护");
-    assert.equal(await nothingLeft(drm), 0);
+    // The session is over; only the button stays, to say why.
+    await until("session over", () => drm.isolated("EasyContent.current() === null"));
+    assert.equal(await drm.isolated("EasyContent.parked()?.problem"), "drm");
+    assert.equal(await nothingLeft(drm), 1);
+    assert.equal(await drm.page.evaluate("document.querySelectorAll('track').length"), 0);
+  },
+
+  async "the page's own text track: translated within 5 s, nothing recognised"() {
+    const tab = await open("track", url("subtitled", { a: "first-a.mp4", v: "first-v.mp4" }));
+    await tab.page.evaluate(`${VIDEO_JS}.currentTime = 9`);
+    const ran = new Set();
+    const watch = setInterval(() => engines(tab.browser).forEach((name) => ran.add(name)), 200);
+    try {
+      await tab.start();
+      const from = Date.now();
+      await until("translated cue from the track", async () => {
+        const now = await tab.isolated("(({ text = '', translation = '' } = {}) => ({ text, translation }))(EasyContent.current()?.overlay)");
+        return (now.text.includes("traffic light") && /[\u4e00-\u9fff]/.test(now.translation)) || now;
+      }, 30000);
+      const took = (Date.now() - from) / 1000;
+      console.log(`  first translation after ${took.toFixed(1)} s`);
+      assert.ok(took <= 5, `first translation took ${took} s`);
+      await tab.says("网站字幕");
+      await sleep(5000);
+      assert.ok(!ran.has("crispasr"), `ran: ${[...ran]}`);
+      assert.ok(ran.has("llama-server"), "the engine watch sees the host's children");
+    } finally {
+      clearInterval(watch);
+    }
+    await tab.toggle();
   },
 
   async "page opened before the extension needs a reload"() {
@@ -599,7 +668,21 @@ try {
   otherPort = ports[1];
   truth = makeMedia();
   const names = Object.keys(cases).filter((name) => name.includes(filter));
-  const results = await Promise.allSettled(names.map((name) => cases[name]()));
+  // These go first, one by one: a 5 s limit that is one user's wait, and a window that needs the focus.
+  const single = names.filter((name) => /within 5 s|headed/.test(name));
+  const rest = names.filter((name) => !single.includes(name));
+  names.splice(0, names.length, ...single, ...rest);
+  const results = [];
+  let next = 0;
+  const work = async (end) => {
+    while (next < end) {
+      const at = next++;
+      [results[at]] = await Promise.allSettled([cases[names[at]]()]);
+    }
+  };
+  await work(single.length);
+  // Each brings its own Chrome and engines; all of them at once starve each other into timeouts.
+  await Promise.all([1, 2, 3, 4].map(() => work(names.length)));
   results.forEach((r, i) => {
     failed ||= r.status === "rejected";
     console.log(r.status === "fulfilled" ? `ok   ${names[i]}` : `FAIL ${names[i]}: ${r.reason.message}`);

@@ -13,18 +13,19 @@
       <p id="title">正在连接 EasyTitle…</p>
       <p id="hint"></p>
     </div>
-    <button type="button" id="toggle">开启字幕</button>
     <button type="button" id="retry" hidden>重试</button>
     <a id="releases" href="https://github.com/huanglizhuo/EasyTitle/releases" target="_blank" rel="noreferrer" hidden>打开 Releases</a>
     <div role="status" aria-live="polite">
       <p id="subtitle"></p>
-      <p id="warning"></p>
     </div>
-    <button type="button" id="action" class="secondary" hidden></button>
+    <button type="button" id="toggle">开启字幕</button>
+    <p id="warning" role="status"></p>
+    <button type="button" id="action" hidden></button>
     <div id="behind" class="card" role="status" hidden>
       <p>字幕暂时落后</p>
       <button type="button" id="nano" class="secondary">切换到 nano</button>
     </div>
+    <label id="site-row" hidden><span>在此网站自动开启<small id="site-name"></small></span> <input type="checkbox" id="site"></label>
     <section id="models" class="card" aria-labelledby="models-title" hidden>
       <p id="models-title" role="status"></p>
       <ul id="models-items"></ul>
@@ -41,10 +42,12 @@
           <option value="original">原文</option>
         </select>
       </label>
+      <label>播放器内字幕开关 <input type="checkbox" name="inVideoToggle"></label>
       <details>
         <summary>更多</summary>
         <label>视频语言 <select name="source"></select></label>
         <p class="note">语言判断有误时，可手动指定视频语言。</p>
+        <label>优先使用网站自带字幕 <input type="checkbox" name="platform"></label>
         <label>识别模型
           <select name="asr">
             <option value="2b">Cohere 2B（默认）· 2.31 GB</option>
@@ -60,12 +63,14 @@
         </label>
         <label>背景透明度 <input type="range" name="transparency" min="0" max="100" step="10"></label>
         <label>上下位置 <input type="range" name="position" min="0" max="70" step="5"></label>
+        <p class="note">也可以在画面上拖动字幕旁的手柄。</p>
         <label>双语顺序
           <select name="order">
             <option value="translation">译文在上</option>
             <option value="original">原文在上</option>
           </select>
         </label>
+        <p class="note">快捷键 <kbd id="shortcut">未设置</kbd>：切换字幕 双语 / 译文 / 关闭。可在 chrome://extensions/shortcuts 修改。</p>
       </details>
     </form>
   </main>

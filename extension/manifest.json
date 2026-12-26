@@ -4,12 +4,22 @@
   "version": "0.1.0",
   "minimum_chrome_version": "116",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0WAF/ko6Tr8gtEyS+ejaFn9D1wFxMw6DZVLNCUd1C9eDOzbI90m06NXGZSBPK4f+rTvkJ4GjGn+wS11cKaUd9hW5oL+UOECXtLXDPBZfbwMV9FyQ/DK5NlxN34Lp4E3/0t6onZiHoqjl3u9aBysmtTdbkGoWuhnMgs7g/5X2zbApQdeAMvp63iVB9R+wLBgCvkBcVyzszfvnL7OKKJY/QnW6jU4t/aSbby1kb7FZvyGyCRjWPcBikYc4Osf5VmPLwD/akM81OsRnxn7KW2AdQUiNQPkKNkMSu15Qx3wshWrL1Ea2cmJn2dleCJGWs8WMOWC4DbP7OIcGXu8VbkzCkwIDAQAB",
-  "permissions": ["nativeMessaging", "storage", "activeTab", "scripting"],
+  "permissions": ["nativeMessaging", "storage", "activeTab", "scripting", "tabCapture", "offscreen"],
   "host_permissions": ["http://*/*", "https://*/*"],
   "background": { "service_worker": "background.js", "type": "module" },
-  "action": { "default_popup": "popup.html" },
+  "commands": {
+    "cycle": { "suggested_key": { "default": "Alt+Shift+S" }, "description": "切换字幕：双语 / 译文 / 关闭" }
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_icon": { "16": "icons/icon-16.png", "32": "icons/icon-32.png", "48": "icons/icon-48.png", "128": "icons/icon-128.png" }
+  },
+  "icons": { "16": "icons/icon-16.png", "32": "icons/icon-32.png", "48": "icons/icon-48.png", "128": "icons/icon-128.png" },
+  "web_accessible_resources": [
+    { "resources": ["icons/*.png"], "matches": ["http://*/*", "https://*/*"] }
+  ],
   "content_scripts": [
     { "matches": ["http://*/*", "https://*/*"], "js": ["hook.js"], "run_at": "document_start", "all_frames": true, "world": "MAIN" },
-    { "matches": ["http://*/*", "https://*/*"], "js": ["pick.js", "cues.js", "settings.js", "overlay.js", "content.js"], "run_at": "document_start", "all_frames": true }
+    { "matches": ["http://*/*", "https://*/*"], "js": ["pick.js", "cues.js", "settings.js", "overlay.js", "record.js", "content.js"], "run_at": "document_start", "all_frames": true }
   ]
 }

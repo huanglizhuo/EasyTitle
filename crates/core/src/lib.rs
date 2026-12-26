@@ -79,11 +79,13 @@ pub const TARGETS: &[(&str, &str)] = &[
 pub type Report<'a> = dyn Fn(&str, f32) + Sync + 'a; // Chinese stage text, progress 0..=1
 
 mod models;
+mod seen;
 pub use models::{
     AsrChoice, DEFAULT_ASR_BYTES, DEFAULT_MT_BYTES, DefaultModelState, ModelError, cached_asr,
     cached_mt, complete_onboarding, default_models_state, ensure_asr, ensure_default_models,
     ensure_models, ensure_mt, model_cache_dir, should_show_onboarding,
 };
+pub use seen::{extension_seen, mark_extension_seen};
 
 pub fn run(job: &Job, cancel: &AtomicBool, report: &Report<'_>) -> Result<PathBuf> {
     run_with_session(job, &mut None, cancel, report)

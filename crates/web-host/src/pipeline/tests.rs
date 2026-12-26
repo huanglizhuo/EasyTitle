@@ -57,6 +57,7 @@ fn rig(
         translate: true,
         asr: AsrChoice::Cohere2B,
         duration_ms: None,
+        live: false,
     };
     let session = Session::new(
         options,
@@ -621,4 +622,159 @@ fn behind_after_ten_seconds_without_the_next_three() {
             ..
         }]
     ));
+}
+
+#[test]
+fn a_live_session_is_never_behind_and_cuts_no_long_chunks() {
+    let mut rig = rig("en", |_| Some(vec![(0, 100, "a.")]));
+    rig.session.live = true;
+    rig.add(0, 8);
+    assert_eq!(rig.start(), Some((0, 8)));
+    rig.finish();
+    // Continuing speech would otherwise wait for up to 25 seconds.
+    rig.add(8, 16);
+    assert_eq!(rig.start(), Some((8, 16)));
+    rig.finish();
+    rig.session.playback(60_000.0, 1.0, false);
+    rig.session.tick(&mut rig.out);
+    assert!(rig.session.behind_since.is_none() && !rig.session.behind);
+}
+
+#[test]
+fn a_live_session_ignores_the_length_it_started_with() {
+    let mut rig = rig("en", |_| Some(vec![(0, 100, "a.")]));
+    rig.session.live = true;
+    // A recorded video that was still loading when the session began.
+    rig.session.duration = Some(4 * S);
+    rig.add(0, 4);
+    assert_eq!(rig.start(), None, "waits for a full chunk");
+}
+
+fn line(start_ms: i64, text: &str, translation: Option<&str>) -> Line {
+    Line {
+        start_ms,
+        end_ms: start_ms + 1000,
+        text: text.into(),
+        translation: translation.map(str::to_owned),
+    }
+}
+
+impl Rig {
+    fn give(&mut self, from: i64, to: i64, lines: Vec<Line>) {
+        self.session
+            .provided(from, to, lines, Some("en"), &mut self.out);
+    }
+}
+
+#[test]
+fn a_given_range_is_never_recognised() {
+    let mut rig = rig("en", |_| Some(vec![(0, 100, "heard.")]));
+    rig.add(0, 90);
+    rig.give(0, 30_000, vec![line(1000, "Given.", None)]);
+    assert_eq!(rig.published(), [(0, 30_000, vec!["Given.".into()])]);
+    // Queued audio went, later audio is dropped, the rest is recognised.
+    rig.add(10, 20);
+    let (from, _) = rig.start().unwrap();
+    assert_eq!(from, 30);
+
+    let mut all = self::rig("en", |_| Some(Vec::new()));
+    all.give(0, 60_000, Vec::new());
+    all.add(0, 60);
+    assert_eq!(all.start(), None);
+    assert!(all.languages.lock().unwrap().is_empty());
+}
+
+#[test]
+fn given_translations_are_kept_and_the_missing_ones_made() {
+    let mut rig = rig("en", |_| None);
+    rig.give(
+        0,
+        10_000,
+        vec![line(0, "One.", Some("一。")), line(2000, "Two.", None)],
+    );
+    assert_eq!(
+        rig.translations(),
+        [(0, 10_000, vec![Some("一。".into()), None])]
+    );
+    let request = rig.request().unwrap();
+    assert_eq!(request.text, "Two.");
+    rig.answer(&request, "二。");
+    assert_eq!(rig.translations(), [(0, 10_000, some(&["一。", "二。"]))]);
+    assert!(rig.request().is_none());
+}
+
+#[test]
+fn given_cues_go_back_in_pieces_of_a_minute_and_of_bounded_size() {
+    let mut rig = rig("en", |_| None);
+    let lines = vec![line(1000, "a.", None), line(150_000, "b.", None)];
+    rig.give(0, 160_000, lines);
+    assert_eq!(
+        rig.published(),
+        [
+            (0, 60_000, vec!["a.".into()]),
+            (60_000, 120_000, vec![]),
+            (120_000, 160_000, vec!["b.".into()]),
+        ]
+    );
+
+    let long = "字".repeat(2000);
+    let lines: Vec<Line> = (0..100).map(|i| line(i * 100, &long, None)).collect();
+    rig.give(0, 10_000, lines);
+    let sent = rig.published();
+    assert!(sent.len() > 1);
+    assert_eq!(sent.iter().map(|p| p.2.len()).sum::<usize>(), 100);
+    assert!(sent.windows(2).all(|p| p[0].1 == p[1].0));
+    for (_, _, texts) in &sent {
+        assert!(texts.iter().map(String::len).sum::<usize>() <= PIECE_BYTES);
+    }
+    // A pile at one millisecond is cut to fit, not sent as one huge message.
+    let lines: Vec<Line> = (0..100).map(|_| line(5, &long, None)).collect();
+    rig.give(0, 10_000, lines);
+    let sent = rig.published();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].2.len() < 30);
+}
+
+#[test]
+fn translation_stays_within_five_minutes_of_the_playhead() {
+    let mut rig = rig("en", |_| None);
+    let lines = vec![
+        line(0, "Start.", None),
+        line(600_000, "Middle.", None),
+        line(1_200_000, "End.", None),
+    ];
+    rig.give(0, 1_300_000, lines);
+    let first = rig.request().unwrap();
+    assert_eq!(first.text, "Start.");
+    rig.answer(&first, "开头。");
+    assert!(rig.request().is_none(), "ten minutes away");
+    rig.session.playback(1_000_000.0, 1.0, true);
+    assert_eq!(rig.request().unwrap().text, "End.");
+}
+
+#[test]
+fn a_running_job_is_cancelled_only_if_wholly_inside_given_cues() {
+    let mut rig = rig("en", |_| {
+        Some(vec![(0, 1000, "heard."), (6000, 7000, "late.")])
+    });
+    rig.add(0, 8);
+    rig.add(100, 140);
+    assert_eq!(rig.start(), Some((0, 8)));
+    let cancel = rig.session.job.as_ref().unwrap().cancel.clone();
+    rig.give(0, 5000, vec![line(0, "given.", None)]);
+    assert!(!cancel.load(Ordering::Relaxed), "reaches outside");
+    rig.out.clear();
+    rig.finish();
+    // Only what lies outside the given range is published.
+    assert_eq!(rig.published(), [(5000, 8000, vec!["late.".into()])]);
+
+    assert_eq!(rig.start(), Some((100, 108)));
+    let cancel = rig.session.job.as_ref().unwrap().cancel.clone();
+    rig.give(90_000, 150_000, vec![line(100_000, "given.", None)]);
+    assert!(cancel.load(Ordering::Relaxed));
+    rig.out.clear();
+    // Its result came too late to stop: still dropped.
+    rig.finish();
+    assert_eq!(rig.published(), []);
+    assert_eq!(rig.session.failures, 0);
 }

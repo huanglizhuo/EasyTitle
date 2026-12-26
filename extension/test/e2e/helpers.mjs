@@ -138,6 +138,7 @@ export async function launch(name, { dataDir, origin, host = HOST, flags = [], b
   const evaluate = async (expression) =>
     (await send("Runtime.evaluate", { expression, returnByValue: true }, sessionId)).result.value;
   browser.evaluate = evaluate;
+  browser.session = sessionId; // for expressions that must be awaited
   browser.shows = (title) =>
     until(`${name} shows ${title}`, async () => {
       const text = await evaluate("document.getElementById('title')?.textContent");

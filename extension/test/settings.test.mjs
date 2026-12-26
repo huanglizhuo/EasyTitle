@@ -18,15 +18,34 @@ test("language lists match tr_core", () => {
 
 test("stored settings are validated field by field", () => {
   assert.deepEqual(defaults, {
-    enabled: true, source: "auto", target: "zh", mode: "bilingual", asr: "2b",
-    size: "medium", order: "translation", transparency: 30, position: 0,
+    enabled: true, inVideoToggle: true, source: "auto", target: "zh", mode: "bilingual", asr: "2b",
+    platform: true, size: "medium", order: "translation", transparency: 30, position: 0, blockedSites: [],
   });
   assert.equal(EasySettings.valid({ enabled: false }).enabled, false);
   assert.equal(EasySettings.valid({ enabled: 0 }).enabled, true);
+  assert.equal(EasySettings.valid({ inVideoToggle: false }).inVideoToggle, false);
+  assert.equal(EasySettings.valid({ inVideoToggle: "false" }).inVideoToggle, true);
   for (const junk of [undefined, null, "x", 5, []]) assert.deepEqual(EasySettings.valid(junk), defaults);
-  const bad = { source: "xx", target: "auto", mode: "both", asr: "7b", size: 3, order: "", transparency: 101, position: "10", extra: 1 };
+  const bad = { inVideoToggle: 1, source: "xx", target: "auto", mode: "both", asr: "7b", size: 3, order: "", transparency: 101, position: "10", extra: 1 };
   assert.deepEqual(EasySettings.valid(bad), defaults);
   assert.deepEqual(EasySettings.valid({ target: "ru", transparency: NaN, position: 70 }), { ...defaults, target: "ru", position: 70 });
+});
+
+test("blockedSites holds host names only, without repeats, at most 500", () => {
+  const sites = (blockedSites) => EasySettings.valid({ blockedSites }).blockedSites;
+  for (const junk of [undefined, null, "a.com", 5, { 0: "a.com" }]) assert.deepEqual(sites(junk), []);
+  assert.deepEqual(sites(["a.com", "a.com", "localhost", "127.0.0.1", "[::1]", "xn--fiq228c.cn", "a_b.example"]),
+    ["a.com", "localhost", "127.0.0.1", "[::1]", "xn--fiq228c.cn", "a_b.example"]);
+  assert.deepEqual(sites(["", "https://a.com", "a.com/x", "a b.com", "*.a.com", "a..com", ".a.com", "A.com", 1, null, "a".repeat(254)]), []);
+  assert.deepEqual(sites(["a".repeat(253)]), ["a".repeat(253)]);
+  const many = Array.from({ length: 501 }, (_, i) => `s${i}.com`);
+  assert.deepEqual(sites(many), many.slice(1));
+});
+
+test("the name a page is blocked by", () => {
+  assert.equal(EasySettings.site("https://www.example.com:8080/a?b#c"), "example.com");
+  assert.equal(EasySettings.site("http://sub.example.com/"), "sub.example.com");
+  for (const url of ["chrome://extensions", "file:///a", "about:blank", "", undefined]) assert.equal(EasySettings.site(url), "");
 });
 
 const item = (id, bytes, ready = false) => ({ id, name: id, bytes, ready });

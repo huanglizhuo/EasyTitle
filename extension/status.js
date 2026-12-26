@@ -85,16 +85,24 @@ const SUBTITLES = {
   searching: "正在查找视频…",
   novideo: "请先播放视频",
   reload: "刷新页面后可提前生成字幕",
-  waiting: "播放器缓冲 · 正在等待声音…",
-  listening: "播放器缓冲 · 正在识别…",
-  idle: "播放器缓冲 · 正在识别…",
+  waiting: "语音识别 · 正在等待声音…",
+  listening: "语音识别 · 正在识别…",
+  idle: "语音识别 · 正在识别…",
   drm: "该视频受版权保护，无法生成字幕",
   unsupported: "当前视频暂不支持生成字幕",
   model: "需要下载模型",
   engine: "字幕已中断",
   host: "字幕已中断",
+  off: "已关闭此视频的字幕",
+  tab: "无法直接读取这个视频的声音，可改用标签页声音",
+  invoke: "请点击浏览器工具栏的 EasyTitle 图标打开本面板，再点「改用标签页声音」",
+  same: "视频语言与字幕语言相同，已停止",
+  site: "此网站不自动开启字幕",
 };
-const ACTIONS = { novideo: "重新检测", reload: "刷新", engine: "重新开启", host: "重新开启" };
+const ACTIONS = {
+  novideo: "重新检测", reload: "刷新", engine: "重新开启", host: "重新开启", off: "开启", same: "仍然显示字幕", site: "立即开启",
+  tab: "改用标签页声音", invoke: "改用标签页声音",
+};
 
 const clock = (ms) => `${String(Math.floor(ms / 60000)).padStart(2, "0")}:${String(Math.floor(ms / 1000) % 60).padStart(2, "0")}`;
 
@@ -105,8 +113,12 @@ export function subtitleView({ active, notes } = {}, tabId, enabled) {
   let text = SUBTITLES[phase] ?? "";
   let action = on ? "" : (ACTIONS[phase] ?? "");
   if (on && (phase === "listening" || phase === "idle") && Number.isFinite(active.preparedMs)) {
-    text = `播放器缓冲 · 已准备到 ${clock(active.preparedMs)}`;
+    text = `语音识别 · 已准备到 ${clock(active.preparedMs)}`;
   }
+  if (on && active.source === "track" && ["waiting", "listening", "idle"].includes(phase)) {
+    text = Number.isFinite(active.preparedMs) ? `网站字幕 · 已准备到 ${clock(active.preparedMs)}` : "网站字幕 · 正在读取…";
+  }
+  if (on && active.live) text = `${text}${text && " · "}跟播模式，字幕会晚几秒`;
   if (!on && !phase) {
     text = active ? "字幕正在另一个标签页继续；播放此页视频后会自动切换过来" : "播放视频后自动开启字幕（静音的视频除外）";
     action = "立即开启";

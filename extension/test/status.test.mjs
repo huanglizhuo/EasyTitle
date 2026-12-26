@@ -71,6 +71,9 @@ test("why a tab has no subtitles, and what can be done about it", () => {
     ["drm", "该视频受版权保护，无法生成字幕", ""],
     ["unsupported", "当前视频暂不支持生成字幕", ""],
     ["model", "需要下载模型", ""],
+    ["off", "已关闭此视频的字幕", "开启"],
+    ["same", "视频语言与字幕语言相同，已停止", "仍然显示字幕"],
+    ["site", "此网站不自动开启字幕", "立即开启"],
   ]) {
     assert.deepEqual(show({ active: { tabId: 2, phase: "idle" }, notes: { 1: note } }), [text, action]);
   }

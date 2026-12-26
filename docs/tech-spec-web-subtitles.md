@@ -53,7 +53,16 @@
 
 阶段 0 补充（2026-12-25）：B站可以截取；Popover 能盖住容器全屏与 `<video>` 自身全屏。
 
-**待验证**：直播、播放器在 Worker 中运行、16GB 机型延迟、YouTube 连续播放（全新临时 profile 约 60 秒后停播，与扩展无关）。
+批次四补充（2026-12-26，无头 Chrome）：
+
+| 测试 | 结果 |
+|---|---|
+| `video.captureStream()` | 同源文件得到实时音轨；静音、调音量不影响取到的声音；换 `src` 会新增音轨，播完音轨结束；跨域无 CORS 的文件调用时抛 `SecurityError`，加密视频抛 `NotSupportedError`；Worker 中的 MSE 可用 |
+| `chrome.tabCapture` | 只有真正触发过扩展（工具栏图标等）才给流；页面内按钮和 `chrome.action.openPopup()` 都不算。授权在同源跳转后保留，跨源跳转后失效 |
+| `MediaRecorder` 的 WebM | host 现有的解码参数可直接使用，位置为 `offsetMs` 加时间戳 |
+| 没有有限时长的 MSE 直播 | 现有播放器缓冲路径可用 |
+
+**待验证**：真实网站的直播、扬声器声音（需人耳）、16GB 机型延迟、YouTube 连续播放（全新临时 profile 约 60 秒后停播，与扩展无关）。
 
 ---
 
@@ -63,11 +72,11 @@
 网页（每个 frame）
   hook.js（MAIN）         截取 appendBuffer，保留最近的声音数据
      │ postMessage
-  content.js（ISOLATED）  找视频、取时间、显示字幕、读取平台字幕
+  content.js（ISOLATED）  找视频、取时间、显示字幕、读取平台字幕、录视频声音
      │ runtime Port
 扩展
   background.js（SW）     会话管理、转发消息
-  offscreen.js            只在标签页声音模式使用
+  offscreen.js            只在标签页声音模式使用（录标签页声音）
   popup                   开关、设置、模型下载、导出
      │ Native Messaging（stdin/stdout）
 EasyTitle.app/Contents/MacOS/easytitle-host
@@ -111,8 +120,8 @@ crates/
   app/                  模型选择、浏览器支持的启用与移除
 extension/              可直接「加载已解压」，无构建步骤
   manifest.json
-  hook.js  content.js  overlay.js  cues.js
-  background.js  offscreen.html  offscreen.js  pcm-worklet.js
+  hook.js  content.js  overlay.js  cues.js  record.js
+  background.js  offscreen.html  offscreen.js  tabaudio.js
   popup.html  popup.js  popup.css
   sites/youtube.js  sites/bilibili.js
   test/*.test.mjs       用 node --test 运行，不打进发布包
@@ -138,7 +147,7 @@ extension/              可直接「加载已解压」，无构建步骤
   "content_scripts": [
     { "matches": ["http://*/*", "https://*/*"], "js": ["hook.js"],
       "run_at": "document_start", "all_frames": true, "world": "MAIN" },
-    { "matches": ["http://*/*", "https://*/*"], "js": ["cues.js", "overlay.js", "content.js"],
+    { "matches": ["http://*/*", "https://*/*"], "js": ["pick.js", "cues.js", "settings.js", "overlay.js", "record.js", "content.js"],
       "run_at": "document_start", "all_frames": true }
   ]
 }
@@ -164,7 +173,7 @@ extension/              可直接「加载已解压」，无构建步骤
 - 有独立音频缓冲时只取音频；只有音视频合并的缓冲时才取它。
 - 每个缓冲保留初始化段和最近 16MB 数据，供中途开始或切回标签页时回放。没有字幕会话时，数据不离开 MAIN world。
 - 淘汰旧数据时必须从完整分片的边界开始保留。append 可能被任意切分，因此按内容查找边界：WebM 找 Cluster 并核对其 Timestamp，MP4 找 `moof` 并核对 `mfhd` 与后续 box。找不到时，从开启时刻的下一个完整分片开始。
-- `mode === "sequence"` 或 `srcObject` 为 `MediaSourceHandle`（播放器在 Worker 中运行）时，不截取，转标签页声音。
+- `mode === "sequence"` 时不截取，提示无法读取。`srcObject`（播放器在 Worker 中运行的 `MediaSourceHandle`）和不是 `blob:` 的地址没有可截取的缓冲，按 §4.6 录音。
 - `encrypted` 事件或 `video.mediaKeys` 非空时，报告 `DRM`，停止截取并丢弃已保留的数据。`encrypted` 在初始化段写入之后才触发，`mediaKeys` 更早，两者都要检查。
 
 MAIN world 与页面共享环境，页面可以伪造这些消息。下游一律把数据当作不可信媒体处理（§9）。
@@ -187,22 +196,31 @@ MAIN world 与页面共享环境，页面可以伪造这些消息。下游一律
 
 ### 4.5 平台字幕
 
-按顺序尝试：
+已实现：`<video>` 的 `textTracks` 中 `subtitles` / `captions` 轨。
 
-1. `<video>` 的 `textTracks` 中 `subtitles` / `captions` 轨。把 `mode` 设为 `hidden` 后读取 `cues`，结束时恢复。
-2. YouTube、B站适配：从页面自己发起的字幕请求响应中读取，不自行构造接口请求。两者各为一个小文件，失效时自动进入下一来源。
+- 指定了视频语言时只用该语言的轨（只比主语言），没有则照常识别。否则先排除与字幕语言相同的轨（只有这种轨时仍使用），依次取正在显示的、标为默认的、第一条。
+- 把 `mode` 设为 `hidden` 读取 `cues`，最多等 2 秒；没有内容就识别。会话结束、页面卸载时恢复原值；页面自己改过的不覆盖。
+- 读到的字幕以 `cues` 消息发给 host，仅做翻译；本次会话不请求播放器声音。之后条数增加就重发。
+- DRM 视频不启动。设置 `platform`（默认开）可关掉。
 
-阶段 0 中页面的字幕响应可以读到，但未登录时 YouTube 返回空内容，B站列表为空；登录后是否可行**待验证**。读到的字幕以 `cues` 消息发给 host，仅做翻译。
+YouTube、B站不使用标准字幕轨，**未适配**。阶段 0 中未登录时 YouTube 返回空内容，B站列表为空；登录后是否可行**待验证**。
+
+同一视频的识别结果保存在 `chrome.storage.session`（只在内存），键为标签页、去掉 `#` 的 frame 地址、时长（秒），上限 50 个；新会话用 `cues` 发回 host。直播不保存。
 
 ### 4.6 标签页声音
 
-1. 用户在面板点击后，`background.js` 调用 `chrome.tabCapture.getMediaStreamId`。
-2. `offscreen.js` 取得音频流，**同时接回扬声器**，否则标签页会静音。
-3. `AudioWorklet` 转为 16kHz 单声道 s16le，每 0.5 秒发送一次。
-4. `content.js` 提供每批声音对应的视频时间。倍速、暂停、拖动后重新对齐；直播使用 `video.currentTime`。
-5. 播放速度不是 1 倍时，捕获到的声音也是变速的，识别质量可能下降，面板给出提示。
+没有播放器缓冲可读时（直接指向媒体文件、`srcObject` 为 `MediaSourceHandle`）边播边录，称为**跟播**。按顺序使用两种方式：
 
-字幕产出时声音已经播完，因此字幕**到达后立即显示**，停留时间取原时长与最短可读时间中的较大值。回看已处理位置时按正常时间显示。
+1. **`video.captureStream()`**（`content.js`）：不需要权限和点击。跨域且无 CORS 时抛 `SecurityError`，转第 2 种。
+2. **`chrome.tabCapture`**：按钮显示「点击改用标签页声音」。只有用户触发过扩展，Chrome 才给流：在面板点「改用标签页声音」、快捷键，或先点过工具栏图标后再点页面内按钮；否则按钮提示先点工具栏图标。`background.js` 取得流编号，`offscreen.js` 取得音频流并**接回扬声器**，否则标签页会静音。绝不自动开始；切换标签页、关闭、跳转到别的地址、出现加密视频、停止或 App 断开时，关闭 offscreen 页面。
+
+两种方式共用 `record.js`：`MediaRecorder` 输出 `audio/webm;codecs=opus`，每秒一段，走 `media` 消息。每段连续的 1 倍速播放是一个新的 `stream`，`offsetMs` 为开始时的 `video.currentTime`；暂停、缓冲、拖动时停止。倍速不为 1 时不录，提示「跟播模式只支持 1 倍速」。
+
+`srcObject` 为实时 `MediaStream`（网页通话等）时不录，报告不支持：`captureStream()` 返回的就是原音轨，结束录音会让通话断声；通话内容也不应未经用户要求就被转写。
+
+DRM 视频两种方式都不用，内容脚本和后台各自检查；页面上任何视频受保护时也不取标签页声音。
+
+字幕产出时声音已经播完。当前时间没有字幕时，显示最近到达的最后两条，时长为其自身时长且不少于 2 秒，结束超过 15 秒的不显示。回看已处理位置时按正常时间显示。
 
 ### 4.7 字幕显示
 
@@ -246,11 +264,10 @@ host 名为 `com.easytitle.host`。App 在用户点「启用」时写入 manifes
 |---|---|---|
 | `hello` | `protocol`, `extVersion` | 第一条消息 |
 | `models` | `action`: `status`/`download`/`cancel`，`asr`, `mode` | 模型状态与下载，不需要会话。`mode` 为 `original` 时不含翻译模型 |
-| `start` | `session`, `input`: `media`/`pcm`/`url`/`cues`，`source`, `target`, `mode`, `asr`: `2b`/`nano`，`durationMs?` | 开始会话，自动结束旧会话 |
-| `media` | `session`, `stream`, `seq`, `offsetMs`, `init`, `data` | MSE 数据 |
-| `pcm` | `session`, `seq`, `mediaMs`, `data` | 标签页声音 |
+| `start` | `session`, `source`, `target`, `mode`, `asr`: `2b`/`nano`，`durationMs?`，`live?` | 开始会话，自动结束旧会话。`live` 表示声音边播边录：不报落后，不按 `durationMs` 收尾，连续语音最长 8 秒一段 |
+| `media` | `session`, `stream`, `seq`, `offsetMs`, `init`, `data` | MSE 数据，或录下的 WebM |
 | `url` | `session`, `url`, `referer` | 直链 |
-| `cues` | `session`, `lang`, `cues[]` | 平台字幕 |
+| `cues` | `session`, `from`, `to`, `language?`, `cues[]`: `{startMs, endMs, text, translation?}` | `from..to` 的字幕已经有了（网站字幕轨或之前会话保存的）。仅当 host 的 `hello` 含 `cues` 时发送 |
 | `playback` | `session`, `mediaMs`, `rate`, `paused` | 播放状态 |
 | `configure` | `session`, 变更的 `asr`/`source`/`target`/`mode` | 识别模型与来源语言从下一段起生效；目标语言与模式保留已识别的文字，译文由近及远重做。所需模型缺失时整条不生效 |
 | `export` | `session`, `format`, `mode` | 导出 |
@@ -260,7 +277,7 @@ host 名为 `com.easytitle.host`。App 在用户点「启用」时写入 manifes
 
 | `type` | 字段 | 说明 |
 |---|---|---|
-| `hello` | `protocol`, `hostVersion` | `protocol` 不同则要求更新 |
+| `hello` | `protocol`, `hostVersion`, `features?` | `protocol` 不同则要求更新；`features` 列出协议 1 之外支持的能力，目前只有 `cues` |
 | `models` | `state`: `ready`/`missing`/`downloading`/`failed`，`items`: `[{id, name, bytes, ready}]`，`doneBytes?`, `totalBytes?`, `code?`, `needBytes?`, `freeBytes?` | 每个 `models` 请求的回复；下载中至多每秒两次。`items` 只列当前选择需要的模型 |
 | `status` | `session`, `phase`, `processed`: `[[from,to]…]`, `behind`, `language`, `preparedMs` | 状态变化时发送，至多每秒一次。`language` 为已锁定或指定的语言；`preparedMs` 为播放位置所在连续就绪范围的终点 |
 | `cues` | `session`, `from`, `to`, `cues[]` | **整体替换**该时间范围内的字幕 |
@@ -270,6 +287,8 @@ host 名为 `com.easytitle.host`。App 在用户点「启用」时写入 manifes
 
 - 字幕格式：`{startMs, endMs, text, translation?}`。
 - 同一范围先发原文，译文完成后再次发送该范围。整体替换使重复或重试都安全。
+- 收到的 `cues` 整条校验：`0 ≤ from < to ≤ 100 小时`；最多 20 000 条；原文与译文各不超过 2 000 字符；`startMs < endMs`，开始时间在 `[from, to)` 内。任何一项不合格回 `BAD_MESSAGE`，全部不收。空白条丢弃。扩展超过 20 000 条或约 4 MB 时分成范围相接的多条消息。
+- host 把这段记为已处理，不再识别；回送时每段最长 60 秒。
 - 拖动进度条不作废结果，因为每条字幕都是绝对时间；只有切换视频才换 `session`。旧 `session` 的消息直接丢弃。
 
 错误码：`VERSION`、`BUSY`、`BAD_MESSAGE`、`MODEL_MISSING`、`DRM`、`UNSUPPORTED_MEDIA`、`URL_BLOCKED`、`ENGINE_FAILED`、`TRANSLATE_FAILED`（每个会话至多一次，原文字幕继续）。
@@ -309,7 +328,7 @@ ffmpeg -hide_banner -nostats -loglevel info -copyts
 |---|---|
 | 会话第一段，或跳到新位置 | 5–8 秒 |
 | 正常提前处理 | 15 秒，允许 8–25 秒 |
-| 标签页声音 | 句间停顿处切开，最长 8 秒 |
+| 跟播（`live`） | 全部按首段的长度切，最长 8 秒 |
 
 - 在允许范围内选能量最低的位置作为切点；没有明显停顿则在最大长度处切开。
 - 若本段最后一条字幕不是完整句子，且后面还有连续声音，就暂不发布，从这句开头并入下一段。合并后最长 30 秒，超出则直接发布。
@@ -324,7 +343,7 @@ ffmpeg -hide_banner -nostats -loglevel info -copyts
 - 识别并发固定为 1。每次选离播放位置最近、尚未处理的声音，先向后找，再补前面。
 - 拖动后，若正在识别的段落与新位置无关且新位置已有数据，取消当前任务。
 - 识别线程与翻译线程分开，识别不等待翻译。翻译也优先处理靠近播放位置的句子。
-- `behind` 判定：即将播放的 3 秒没有就绪，并持续 10 秒。只看原文，不看译文。
+- `behind` 判定：即将播放的 3 秒没有就绪，并持续 10 秒。只看原文，不看译文。跟播会话从不判为落后。
 - 某段引擎失败时重试一次，仍失败则跳过并记录为未处理范围，不中断会话。连续失败 3 段则结束会话。
 
 ### 6.4 语言
@@ -334,6 +353,7 @@ ffmpeg -hide_banner -nostats -loglevel info -copyts
 - 不使用 `crispasr --lid-backend`：阶段 0 中它没有改变输出。
 - 静音或纯音乐时 `crispasr` 返回一个空文字的 segment，按「没有人声」处理，不算失败。
 - 识别出的语言与目标语言相同时不翻译。
+- 只翻译播放位置前后 5 分钟内的句子，拖动后窗口随之移动。
 
 ### 6.5 翻译
 
@@ -353,6 +373,8 @@ ffmpeg -hide_banner -nostats -loglevel info -copyts
 - 只带 `Referer`，拒绝含 CR/LF 的值。**不带 Cookie**。
 - 任何失败都转标签页声音。
 
+直链读取**尚未实现**；直接指向文件的视频目前按 §4.6 边播边录。
+
 检查与实际连接之间，DNS 结果仍可能变化。影响限于对内网地址发起一次媒体读取，结果只会成为该页面上的字幕，首版接受此残余风险。
 
 ### 6.7 导出
@@ -361,7 +383,7 @@ host 在内存中保存当前会话的字幕，用现有 `subtitle::render` 生�
 
 - 只包含已处理字幕。`译文`和`双语`模式下，若有字幕还没译完，先补译，补译失败的计入 `skipped`。
 - 文件名：`<标题> [00.00-12.34].srt`；范围不连续时用 `[部分]`，面板列出具体范围。
-- 标签页声音模式下，字幕时间仍是视频时间。直播以会话开始为 0。
+- 跟播时字幕时间同样是 `video.currentTime`。
 
 ---
 
@@ -397,9 +419,10 @@ App 选择 nano 时，把 `ensure_asr` 返回的路径放入 `Job.asr_model`。�
 ## 8. 打包与发布
 
 - `scripts/package-macos.sh` 增加编译、复制并签名 `easytitle-host` 到 `Contents/MacOS/`。`resolve_bin` 已会查找可执行文件所在目录，因此能直接找到同目录的三个引擎。
+- 同一脚本在签名前把 `extension/`（不含测试与隐藏文件）复制到 `Contents/Resources/extension/`。App 启动时复制到数据目录的 `extension/`，内容不同时先写临时目录再整体替换；开发运行找不到 Resources 时用仓库的 `extension/`。
+- host 收到协议相符的 `hello` 后，在数据目录写 `extension-seen`，内容只有扩展版本号（限长，只含数字和点）。App 在引导页打开时每秒读一次；缺失或损坏视为未连接。版本与随包扩展不同时提示重新加载。
 - 新增 `scripts/package-release.sh`，生成：
   - `EasyTitle-<版本>-macos-arm64.zip`，用 `ditto -c -k --keepParent` 保留签名；
-  - `EasyTitle-extension-<版本>.zip`，不含测试；
   - `SHA256SUMS`。
 - App、host、扩展使用同一版本号；`protocol` 单独递增。
 - 签名仍为临时签名，未经公证。安装说明需写明 macOS 的拦截步骤，不建议用户关闭 Gatekeeper。
@@ -416,6 +439,7 @@ App 选择 nano 时，把 `ensure_asr` 返回的路径放入 `Job.asr_model`。�
 | 网页诱导开启 | 字幕默认开启，网页自动播放有声视频即可开始会话。只有当前标签页能开始，同时只有一个会话；总开关、立即开启与模型下载只能由扩展面板操作 |
 | 借直链访问内网或本地文件 | §6.6 |
 | Cookie 泄露 | 扩展不申请权限，协议中没有 Cookie 字段 |
+| 网页诱导录下标签页声音 | Chrome 要求用户先触发扩展；页面内按钮只认真实点击；offscreen 页面只听本扩展后台的消息；后台校验它发回的类型、大小与会话 |
 | 字幕文本注入页面 | 只用 `textContent` |
 | 命令参数注入 | 使用参数数组；语言、模型只接受枚举值 |
 | 日志泄露观看记录 | 日志不写完整网址、标题、字幕文本 |
@@ -443,7 +467,7 @@ App 选择 nano 时，把 `ensure_asr` 返回的路径放入 `Job.asr_model`。�
 
 | 风险 | 影响 | 应对 |
 |---|---|---|
-| 主要网站无法截取 MSE 声音 | 失去提前量 | 转标签页声音；若多数网站如此，按计划阶段 0 的结论调整产品承诺 |
+| 主要网站无法截取 MSE 声音 | 失去提前量 | 目前只提示无法读取，未自动回退到录音；若多数网站如此，按计划阶段 0 的结论调整产品承诺 |
 | 播放器提前缓冲很短 | 字幕晚到 | 缩短首段；提示 nano；转跟播模式 |
 | 16GB 机器上模型被反复换出 | 每段启动变慢 | 测试 `crispasr --server` 常驻；或把 nano 设为低内存时的推荐项 |
 | 网站更新导致平台字幕适配失效 | 少一种快速来源 | 自动进入下一来源 |

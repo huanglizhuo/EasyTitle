@@ -12,6 +12,8 @@ function render() {
   const v = view(last);
   $("title").textContent = v.title;
   $("hint").textContent = v.hint;
+  // A working connection is not news; #title is still written, it is how the state can be read.
+  $("title").hidden = $("hint").hidden = last.state === "connected";
   $("retry").hidden = !v.retry;
   $("releases").hidden = !v.releases;
 
@@ -23,7 +25,9 @@ function render() {
   $("subtitle").textContent = m && s.text === "需要下载模型" ? "" : s.text;
   $("warning").textContent = s.warning;
   $("action").textContent = s.action;
-  $("action").hidden = !s.action || (!connected && !["重新开启", "刷新"].includes(s.action));
+  $("action").hidden = !s.action || (!connected && !["重新开启", "刷新", "开启", "仍然显示字幕", "改用标签页声音"].includes(s.action));
+  // What the message asks for is the main button; the master switch steps back.
+  $("toggle").classList.toggle("secondary", !$("action").hidden);
   $("behind").hidden = !s.behind || settings.asr === "nano";
 
   $("models").hidden = !m;
@@ -38,7 +42,12 @@ function render() {
     modelAction = m.action;
   }
   $("settings").hidden = !connected && !on;
+
+  $("site-row").hidden = !site;
+  $("site-name").textContent = site;
+  $("site").checked = !settings.blockedSites.includes(site);
 }
+const site = EasySettings.site(tab?.url);
 
 const form = $("settings");
 for (const [name, list] of [["source", EasySettings.SOURCES], ["target", EasySettings.TARGETS]]) {
@@ -46,7 +55,10 @@ for (const [name, list] of [["source", EasySettings.SOURCES], ["target", EasySet
 }
 function fill() {
   for (const [key, value] of Object.entries(settings)) {
-    if (form.elements[key]) form.elements[key].value = value;
+    const field = form.elements[key];
+    if (!field) continue;
+    if (field.type === "checkbox") field.checked = Boolean(value);
+    else field.value = value;
   }
 }
 function save(changes) {
@@ -57,10 +69,24 @@ function save(changes) {
 }
 fill();
 form.addEventListener("input", (event) => {
-  const { name, value, type } = event.target;
-  save({ [name]: type === "range" ? Number(value) : value });
+  const { name, value, type, checked } = event.target;
+  save({ [name]: type === "checkbox" ? checked : type === "range" ? Number(value) : value });
 });
 form.addEventListener("submit", (event) => event.preventDefault());
+// The shortcut and dragging on the video write settings too; a stale copy here must not undo them.
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== "local" || !changes.settings) return;
+  settings = EasySettings.valid(changes.settings.newValue);
+  fill();
+  render();
+});
+$("site").addEventListener("change", () => {
+  const others = settings.blockedSites.filter((name) => name !== site);
+  save({ blockedSites: $("site").checked ? others : [...others, site] });
+});
+chrome.commands.getAll().then((commands) => {
+  $("shortcut").textContent = commands.find((c) => c.name === "cycle")?.shortcut || "未设置";
+});
 
 if (!stored.noticeSeen) {
   $("notice").hidden = false;
@@ -83,7 +109,7 @@ $("models-button").addEventListener("click", () => port.postMessage({ type: mode
 $("nano").addEventListener("click", () => save({ asr: "nano" }));
 $("action").addEventListener("click", () => {
   if ($("action").textContent === "刷新") chrome.tabs.reload(tab.id);
-  else port.postMessage({ type: "start" });
+  else port.postMessage({ type: "start", ...($("action").textContent === "改用标签页声音" && { tab: true }) });
 });
 render();
 open();
