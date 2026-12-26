@@ -194,8 +194,8 @@ function serve(request, response) {
 let ports;
 const url = (route, query) => `http://localhost:${ports[0]}/${route}?${new URLSearchParams(query)}`;
 
-// A browser with one page; `toggle()` clicks the button in the real action popup of that tab.
-async function open(name, pageUrl, { frame = false, beforeExtension = false, headed = false } = {}) {
+// A browser with one page; `start()` and `toggle()` click buttons in the real action popup of that tab.
+async function open(name, pageUrl, { frame = false, beforeExtension = false, headed = false, audible = false } = {}) {
   let targetId;
   const create = async (browser) => {
     // A tab, not a new window: headless Chrome refuses fullscreen in the latter.
@@ -208,6 +208,7 @@ async function open(name, pageUrl, { frame = false, beforeExtension = false, hea
     flags: ["--autoplay-policy=no-user-gesture-required", "--window-size=1000,800"],
     beforeLoad: beforeExtension ? create : undefined,
     headed,
+    audible,
   });
   await browser.shows("已连接");
   trackHosts(browser.child.pid);
@@ -225,6 +226,15 @@ async function open(name, pageUrl, { frame = false, beforeExtension = false, hea
   async function toggle() {
     await openPopup();
     await popup.evaluate("document.getElementById('toggle').click()");
+  }
+  // A paused video does not start by itself: "立即开启".
+  async function start() {
+    await openPopup();
+    await until("start offered", async () => {
+      const label = await popup.evaluate("document.getElementById('action').hidden ? '' : document.getElementById('action').textContent");
+      return label === "立即开启" || label;
+    });
+    await popup.evaluate("document.getElementById('action').click()");
   }
   async function openPopup() {
     await browser.send("Target.activateTarget", { targetId });
@@ -262,7 +272,7 @@ async function open(name, pageUrl, { frame = false, beforeExtension = false, hea
     await popup.evaluate(`(() => { const e = document.querySelector('[name=${field}]'); e.value = '${value}'; e.dispatchEvent(new Event('input', { bubbles: true })); })()`);
   }
 
-  return { choose, fullscreen, browser, targetId, page, toggle, says, popupText, isolated, overlay };
+  return { choose, fullscreen, browser, targetId, page, start, toggle, says, popupText, isolated, overlay };
 }
 
 // Records every change of the on-screen text together with the video time it happened at.
@@ -327,9 +337,63 @@ const nothingLeft = (tab) =>
 
 let truth;
 const cases = {
+  async "default on: follows the active tab"() {
+    const a = await open("follow", url("page", { a: "first-a.mp4", v: "first-v.mp4" }), { audible: true });
+    const { browser } = a;
+    // No popup at all, not even the tab launch() used to check the connection.
+    const panel = () => targets(browser).then((all) => all.find((t) => t.type === "page" && t.url.endsWith("/popup.html")));
+    await browser.send("Target.closeTarget", { targetId: (await panel()).targetId });
+    const bUrl = url("page", { a: "second-a.mp4", v: "second-v.mp4" });
+    const { targetId: bId } = await browser.send("Target.createTarget", { url: bUrl });
+    const bPage = await attach(browser, bId);
+    await until("page b has media", () => bPage.evaluate("document.querySelector('video')?.readyState >= 2"));
+    const activate = (targetId) => browser.send("Target.activateTarget", { targetId });
+    const tabs = { A: a.page, B: bPage };
+    const inContent = (page, expression) => page.evaluate(expression, { isolated: true });
+    const running = async () => {
+      let out = "";
+      for (const [name, page] of Object.entries(tabs)) if (await inContent(page, "Boolean(EasyContent.current())")) out += name;
+      return out;
+    };
+    const overlays = (page) => page.evaluate("document.querySelectorAll('[popover]').length");
+    const onlyIn = (name, ms = 30000) =>
+      until(`session only in ${name || "no tab"}`, async () => {
+        const now = await running();
+        return now === name || now;
+      }, ms);
+    const video = (page, code) => page.evaluate(`(() => { const v = ${VIDEO_JS}; ${code} })()`);
+
+    await activate(a.targetId);
+    await video(a.page, "v.loop = true; v.muted = true; v.play()");
+    await sleep(4000);
+    assert.equal(await running(), "", "a muted video starts nothing");
+    await video(a.page, "v.muted = false");
+    await onlyIn("A");
+    await until("a cue in A", async () => Boolean((await inContent(a.page, "EasyContent.current()?.overlay.text"))) || "no text", 90000);
+
+    await activate(bId);
+    await sleep(3000);
+    assert.equal(await running(), "A", "a paused video elsewhere leaves A alone");
+    await video(bPage, "v.loop = true; v.play()");
+    await onlyIn("B");
+    assert.equal(await overlays(a.page), 0);
+    await activate(a.targetId);
+    await onlyIn("A");
+    assert.equal(await overlays(bPage), 0);
+
+    await a.toggle();
+    await onlyIn("");
+    await activate(bId);
+    await video(bPage, "v.pause(); return v.play()");
+    await sleep(3000);
+    assert.deepEqual([await running(), await overlays(a.page), await overlays(bPage)], ["", 0, 0], "stays off");
+    await a.toggle();
+    await onlyIn("A");
+  },
+
   async "bilingual: translation arrives under an unmoved original; target and mode changes keep earlier cues"() {
     const tab = await open("bilingual", url("page", { a: "first-a.mp4", v: "first-v.mp4" }));
-    await tab.toggle();
+    await tab.start();
     await ready(tab, 14);
     await tab.page.evaluate(`${VIDEO_JS}.currentTime = 8.5`);
     const now = () => tab.isolated("(({ text = '', translation = '' } = {}) => ({ text, translation }))(EasyContent.current()?.overlay)");
@@ -369,7 +433,7 @@ const cases = {
 
   async "rates 0.75 / 1.5 / 2, ten seeks, disable (MP4, separate buffers, lazy player)"() {
     const tab = await open("sync", url("page", { a: "first-a.mp4", v: "first-v.mp4", lazy: 1 }));
-    await tab.toggle();
+    await tab.start();
     await ready(tab, 14);
     const t = truth.first.truth;
     checkSync("rate 0.75", errors(await play(tab, 0, 15, 0.75), t), 3);
@@ -395,7 +459,7 @@ const cases = {
 
   async "WebM (abort on seek), overlay, new source replaces old, tab close"() {
     const tab = await open("webm", url("page", { a: "first-a.webm", v: "first-v.webm", lazy: 1, abort: 1 }));
-    await tab.toggle();
+    await tab.start();
     await ready(tab, 10); // the lazy player has only loaded about 16 s
     checkSync("webm rate 1", errors(await play(tab, 0, 10, 1), truth.first.truth), 2);
     checkSync("webm after seek with abort()", errors(await play(tab, 36.5, 44, 1), truth.first.truth), 1);
@@ -415,7 +479,7 @@ const cases = {
     assert.deepEqual({ ...style, pageSees: undefined }, { open: true, pointer: "none", color: "rgb(255, 255, 255)", inside: true, pageSees: undefined });
     assert.equal(await tab.page.evaluate("document.querySelector('[popover]').shadowRoot"), null, "closed shadow root");
 
-    await tab.page.evaluate(`load(${VIDEO_JS}, ["second-a.webm", "second-v.webm"])`);
+    await tab.page.evaluate(`load(${VIDEO_JS}, ["second-a.webm", "second-v.webm"]).then(() => ${VIDEO_JS}.play())`);
     await sleep(100);
     assert.notEqual(word((await tab.overlay()).text), "bicycles", "old subtitles disappear at once");
     await until("a new session", () => tab.isolated("Boolean(EasyContent.current())"));
@@ -423,7 +487,7 @@ const cases = {
     checkSync("second source", errors(await play(tab, 0, 16, 1), truth.second.truth), 2);
 
     // Close while the host is busy: its ffmpeg/recogniser processes must go.
-    await tab.page.evaluate(`load(${VIDEO_JS}, ["first-muxed.mp4"])`);
+    await tab.page.evaluate(`load(${VIDEO_JS}, ["first-muxed.mp4"]).then(() => ${VIDEO_JS}.play())`);
     await until("engine processes running", async () => engines(tab.browser).length > 0 || engines(tab.browser), 30000);
     const busy = engines(tab.browser);
     await tab.browser.send("Target.closeTarget", { targetId: tab.targetId });
@@ -436,7 +500,7 @@ const cases = {
 
   async "strict CSP, muxed MP4, second video takes over"() {
     const tab = await open("csp", url("csp", { a: "first-muxed.mp4" }));
-    await tab.toggle();
+    await tab.start();
     await ready(tab, 14);
     checkSync("csp + muxed", errors(await play(tab, 0, 10, 1), truth.first.truth), 2);
     assert.equal(await tab.isolated("getComputedStyle(chrome.dom.openOrClosedShadowRoot(document.querySelector('[popover]')).querySelector('.o')).color"), "rgb(255, 255, 255)", "styles apply under CSP");
@@ -448,7 +512,7 @@ const cases = {
 
   async "popover stays over fullscreen container and fullscreen video (headed)"() {
     const tab = await open("full", url("page", { a: "first-a.mp4", v: "first-v.mp4" }), { headed: true });
-    await tab.toggle();
+    await tab.start();
     await ready(tab, 14);
     await tab.page.evaluate(`${VIDEO_JS}.currentTime = 9`);
     await until("cue", async () => (await tab.overlay()).text.includes("traffic light") || tab.overlay());
@@ -480,14 +544,14 @@ const cases = {
       const access = await navigator.requestMediaKeySystemAccess("org.w3.clearkey", [{ initDataTypes: ["cenc"], audioCapabilities: [{ contentType: 'audio/mp4; codecs="mp4a.40.2"' }] }]);
       await ${VIDEO_JS}.setMediaKeys(await access.createMediaKeys());
     })()`);
-    await tab.toggle();
+    await tab.start();
     await tab.says("版权保护");
     assert.equal(await tab.page.evaluate("sent"), 0);
   },
 
   async "cross-origin iframe"() {
     const tab = await open("frame", url("frame", { a: "first-a.mp4", v: "first-v.mp4" }), { frame: true });
-    await tab.toggle();
+    await tab.start();
     await ready(tab, 14);
     checkSync("iframe", errors(await play(tab, 0, 10, 1), truth.first.truth), 2);
   },
@@ -496,7 +560,6 @@ const cases = {
     const tab = await open("broken", url("broken", { a: "first-a.mp4", v: "first-v.mp4" }));
     await tab.page.evaluate(`${VIDEO_JS}.play()`);
     await until("video plays", () => tab.page.evaluate(`${VIDEO_JS}.currentTime > 2`));
-    await tab.toggle();
     await tab.says("暂不支持");
     assert.deepEqual(await tab.page.evaluate("errors"), []);
     const before = await tab.page.evaluate(`${VIDEO_JS}.currentTime`);
@@ -504,7 +567,7 @@ const cases = {
     assert.ok((await tab.page.evaluate(`${VIDEO_JS}.currentTime`)) > before + 0.5);
 
     const drm = await open("drm", url("page", { a: "first-a.mp4", v: "first-v.mp4" }));
-    await drm.toggle();
+    await drm.start();
     await ready(drm, 8);
     await drm.page.evaluate(`${VIDEO_JS}.dispatchEvent(new Event('encrypted'))`);
     await drm.says("版权保护");
@@ -513,7 +576,6 @@ const cases = {
 
   async "page opened before the extension needs a reload"() {
     const tab = await open("reload", url("page", { a: "first-a.mp4", v: "first-v.mp4" }), { beforeExtension: true });
-    await tab.toggle();
     await tab.says("刷新");
   },
 };

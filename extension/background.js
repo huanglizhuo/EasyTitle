@@ -6,7 +6,6 @@ const HOST = "com.easytitle.host";
 const popups = new Set();
 let port = null;
 let status = { state: "connecting" };
-let ticking = 0;
 let models = null; // the host's last `models` message
 let settings = EasySettings.valid();
 const loaded = chrome.storage.local.get("settings").then((stored) => {
@@ -34,14 +33,20 @@ function drop() {
 }
 
 const sessions = createSessions({
-  send(msg) {
-    // Nothing is queued here: without a port there is no session to feed.
-    if (!port && msg.type === "start") connect();
-    port?.postMessage(msg);
+  // Nothing is queued here: without a port there is no session to feed.
+  send: (msg) => port?.postMessage(msg),
+  // For a session about to start. Only the user retries a host that turned us away.
+  host(force) {
+    if (port) return true;
+    if (!force && ["missing", "version", "busy"].includes(status.state)) return false;
+    connect();
+    return true;
   },
   loaded,
   settings: () => settings,
   ready: (asr, mode) => models?.state === "ready" && modelsFor(models, { asr, mode }),
+  missing: (asr, mode) => modelsFor(models, { asr, mode }) && models.state !== "ready",
+  now: () => Date.now(),
   async probe(tabId) {
     try {
       await chrome.tabs.sendMessage(tabId, { type: "probe" });
@@ -52,15 +57,16 @@ const sessions = createSessions({
   },
   wait: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   uuid: () => crypto.randomUUID(),
-  changed() {
-    publish(status);
-    // While a tab is on without a session, look for its video once a second.
-    // ponytail: enabled state dies with the worker, which the open native port keeps alive.
-    const on = Boolean(sessions.state().active);
-    if (on && !ticking) ticking = setInterval(sessions.probe, 1000);
-    if (!on && ticking) ticking = clearInterval(ticking) ?? 0;
-  },
+  changed: () => publish(status),
 });
+
+// Subtitles go to the tab in front, which the worker looks up itself.
+async function follow(force = false) {
+  await loaded;
+  if (!settings.enabled) return;
+  const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  sessions.follow(/^https?:/.test(tab?.url) ? tab.id : null, force);
+}
 
 function connect() {
   drop();
@@ -73,12 +79,16 @@ function connect() {
       models = msg;
       sessions.sync();
       publish(status);
+      if (msg.state === "ready") follow(); // a download may just have finished
       return;
     }
     publish(fromMessage(status, msg));
     if (status.state === "busy" || status.state === "version") return drop();
     sessions.fromHost(msg);
-    if (msg.type === "hello") loaded.then(() => askModels());
+    if (msg.type === "hello") {
+      loaded.then(() => askModels());
+      follow();
+    }
     else if (msg.code === "MODEL_MISSING") askModels();
   });
   native.onDisconnect.addListener(() => {
@@ -92,7 +102,7 @@ function connect() {
   native.postMessage({ type: "hello", protocol: PROTOCOL, extVersion: chrome.runtime.getManifest().version });
 }
 
-// Only the popup may switch subtitles on: content scripts have a tab, web pages cannot connect.
+// Only the popup may force subtitles on: content scripts have a tab, web pages cannot connect.
 function fromPopup(sender) {
   return !sender.tab && sender.id === chrome.runtime.id && sender.url === chrome.runtime.getURL("popup.html");
 }
@@ -113,15 +123,7 @@ chrome.runtime.onConnect.addListener((client) => {
     if (msg === "retry") connect();
     if (!fromPopup(client.sender)) return;
     if (msg?.type === "download" || msg?.type === "cancel") return askModels(msg.type);
-    if (!Number.isInteger(msg?.tabId)) return;
-    if (msg.type === "enable") {
-      if (!port) connect();
-      sessions.enable(msg.tabId);
-    } else if (msg.type === "disable") {
-      sessions.disable(msg.tabId);
-    } else if (msg.type === "recheck") {
-      sessions.probe();
-    }
+    if (msg?.type === "start") follow(true);
   });
   if (!port) return connect();
   client.postMessage(snapshot());
@@ -134,6 +136,21 @@ chrome.storage.onChanged.addListener((changes, area) => {
   settings = EasySettings.valid(changes.settings.newValue);
   if (before.asr !== settings.asr || before.mode !== settings.mode) askModels();
   sessions.sync();
+  if (before.enabled && !settings.enabled) sessions.off();
+  else if (!before.enabled && settings.enabled) follow(true);
 });
 
-chrome.tabs.onRemoved.addListener((tabId) => sessions.disable(tabId));
+chrome.tabs.onRemoved.addListener((tabId) => sessions.close(tabId));
+chrome.tabs.onActivated.addListener(() => follow());
+chrome.windows.onFocusChanged.addListener((windowId) => {
+  if (windowId !== chrome.windows.WINDOW_ID_NONE) follow();
+});
+// Also covers what content.js cannot hear: videos in closed shadow roots, and unmuting.
+chrome.tabs.onUpdated.addListener((tabId, changes) => {
+  if (changes.audible === true) follow();
+});
+// Only a hint to look; it carries no authority.
+chrome.runtime.onMessage.addListener((msg, sender) => {
+  if (msg?.type === "playing" && sender.id === chrome.runtime.id && sender.tab) follow();
+});
+follow();

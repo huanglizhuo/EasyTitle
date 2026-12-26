@@ -25,7 +25,7 @@ test("cues: a long cue stays visible behind later short ones", () => {
   assert.deepEqual(cues.active(3000).map((c) => c.text), ["long"]);
 });
 
-test("video choice: playing first, then the larger visible area", () => {
+test("video choice: audible, then playing, then the larger visible area", () => {
   const list = [
     { id: 1, area: 900, playing: false },
     { id: 2, area: 100, playing: true },
@@ -35,6 +35,7 @@ test("video choice: playing first, then the larger visible area", () => {
   assert.equal(EasyPick.video(list).id, 3);
   assert.equal(EasyPick.video([list[0]]).id, 1);
   assert.equal(EasyPick.video([list[3]]), null);
+  assert.equal(EasyPick.video(list.map((v) => ({ ...v, loud: v.id === 2 }))).id, 2);
 });
 
 test("forged hook messages are rejected", () => {
@@ -55,15 +56,11 @@ test("forged hook messages are rejected", () => {
 test("popup subtitle text", () => {
   const active = { tabId: 1, phase: "idle", preparedMs: 205000 };
   const show = (state, tab) => {
-    const { on, button, text } = subtitleView(state, tab);
+    const { on, button, text } = subtitleView(state, tab, true);
     return { on, button, text };
   };
   assert.deepEqual(show({ active }, 1), { on: true, button: "关闭字幕", text: "播放器缓冲 · 已准备到 03:25" });
-  assert.deepEqual(show({ active, notes: { 2: "moved" } }, 2), { on: false, button: "开启字幕", text: "已在另一个标签页开启字幕" });
+  assert.deepEqual(show({ active }, 2), { on: false, button: "关闭字幕", text: "字幕正在另一个标签页继续；播放此页视频后会自动切换过来" });
   assert.equal(show({ active: { ...active, preparedMs: null } }, 1).text, "播放器缓冲 · 正在识别…");
-  for (const [phase, text, action] of [["novideo", "请先播放视频", "重新检测"], ["reload", "刷新页面后可提前生成字幕", "刷新"], ["drm", "该视频受版权保护，无法生成字幕", "知道了"]]) {
-    const v = subtitleView({ active: { tabId: 1, phase } }, 1);
-    assert.deepEqual([v.text, v.action], [text, action]);
-  }
-  assert.equal(subtitleView({ active: { ...active, behind: true } }, 1).behind, true);
+  assert.equal(subtitleView({ active: { ...active, behind: true } }, 1, true).behind, true);
 });

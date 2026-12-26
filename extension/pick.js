@@ -1,9 +1,9 @@
 // Pure choices shared by content.js, background.js and tests. Classic script.
 globalThis.EasyPick = {
-  // Playing beats paused, then the larger visible area wins.
+  // Audible beats playing beats paused, then the larger visible area wins.
   video(list) {
     return list.reduce(
-      (best, v) => (v.area > 0 && (!best || (v.playing - best.playing || v.area - best.area) > 0) ? v : best),
+      (best, v) => (v.area > 0 && (!best || (v.loud - best.loud || v.playing - best.playing || v.area - best.area) > 0) ? v : best),
       null,
     );
   },

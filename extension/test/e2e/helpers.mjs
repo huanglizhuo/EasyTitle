@@ -61,7 +61,7 @@ export function trackHosts(root) {
   }
 }
 
-export async function launch(name, { dataDir, origin, host = HOST, flags = [], beforeLoad, headed = false }) {
+export async function launch(name, { dataDir, origin, host = HOST, flags = [], beforeLoad, headed = false, audible = false }) {
   const profile = path.join(tmp, name);
   fs.mkdirSync(path.join(profile, "NativeMessagingHosts"), { recursive: true });
   if (origin) {
@@ -80,7 +80,9 @@ export async function launch(name, { dataDir, origin, host = HOST, flags = [], b
     CHROME,
     [
       ...(headed ? [] : ["--headless=new"]), `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check",
-      "--use-mock-keychain", "--mute-audio", "--remote-debugging-pipe", "--enable-unsafe-extension-debugging",
+      "--use-mock-keychain",
+      // --mute-audio also keeps tabs.audible false; a null output device is silent and does not.
+      audible ? "--disable-audio-output" : "--mute-audio", "--remote-debugging-pipe", "--enable-unsafe-extension-debugging",
       ...flags, "about:blank",
     ],
     { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"], env: { ...process.env, TR_DATA_DIR: dataDir } },

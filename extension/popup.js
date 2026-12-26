@@ -6,7 +6,6 @@ const stored = await chrome.storage.local.get(["settings", "noticeSeen"]);
 let settings = EasySettings.valid(stored.settings);
 let port;
 let last = { state: "connecting" };
-let on = false;
 let modelAction = "";
 
 function render() {
@@ -16,17 +15,15 @@ function render() {
   $("retry").hidden = !v.retry;
   $("releases").hidden = !v.releases;
 
-  const s = subtitleView(last.subtitles, tab?.id);
+  const s = subtitleView(last.subtitles, tab?.id, settings.enabled);
   const connected = last.state === "connected";
   const m = connected ? modelView(last.models, settings) : null;
-  on = s.on;
+  const on = s.on;
   $("toggle").textContent = s.button;
-  $("toggle").hidden = !connected && !on;
-  $("toggle").disabled = !on && Boolean(m);
   $("subtitle").textContent = m && s.text === "需要下载模型" ? "" : s.text;
   $("warning").textContent = s.warning;
   $("action").textContent = s.action;
-  $("action").hidden = !s.action;
+  $("action").hidden = !s.action || (!connected && !["重新开启", "刷新"].includes(s.action));
   $("behind").hidden = !s.behind || settings.asr === "nano";
 
   $("models").hidden = !m;
@@ -48,7 +45,9 @@ for (const [name, list] of [["source", EasySettings.SOURCES], ["target", EasySet
   form.elements[name].append(...list.map(([code, label]) => new Option(label, code)));
 }
 function fill() {
-  for (const [key, value] of Object.entries(settings)) form.elements[key].value = value;
+  for (const [key, value] of Object.entries(settings)) {
+    if (form.elements[key]) form.elements[key].value = value;
+  }
 }
 function save(changes) {
   settings = EasySettings.valid({ ...settings, ...changes });
@@ -79,12 +78,12 @@ function open() {
 }
 
 $("retry").addEventListener("click", () => port.postMessage("retry"));
-$("toggle").addEventListener("click", () => port.postMessage({ type: on ? "disable" : "enable", tabId: tab.id }));
+$("toggle").addEventListener("click", () => save({ enabled: !settings.enabled }));
 $("models-button").addEventListener("click", () => port.postMessage({ type: modelAction }));
 $("nano").addEventListener("click", () => save({ asr: "nano" }));
 $("action").addEventListener("click", () => {
-  const label = $("action").textContent;
-  if (label === "刷新") chrome.tabs.reload(tab.id);
-  else port.postMessage({ type: label === "知道了" ? "disable" : "recheck", tabId: tab.id });
+  if ($("action").textContent === "刷新") chrome.tabs.reload(tab.id);
+  else port.postMessage({ type: "start" });
 });
+render();
 open();

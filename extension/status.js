@@ -91,26 +91,31 @@ const SUBTITLES = {
   drm: "该视频受版权保护，无法生成字幕",
   unsupported: "当前视频暂不支持生成字幕",
   model: "需要下载模型",
-  engine: "字幕已中断，请重新开启",
-  host: "字幕已中断，请重新开启",
-  moved: "已在另一个标签页开启字幕",
+  engine: "字幕已中断",
+  host: "字幕已中断",
 };
-const ACTIONS = { novideo: "重新检测", reload: "刷新", drm: "知道了" };
+const ACTIONS = { novideo: "重新检测", reload: "刷新", engine: "重新开启", host: "重新开启" };
 
 const clock = (ms) => `${String(Math.floor(ms / 60000)).padStart(2, "0")}:${String(Math.floor(ms / 1000) % 60).padStart(2, "0")}`;
 
-export function subtitleView({ active, notes } = {}, tabId) {
+export function subtitleView({ active, notes } = {}, tabId, enabled) {
+  if (!enabled) return { on: false, button: "开启字幕", text: "", action: "", behind: false, warning: "" };
   const on = active?.tabId === tabId;
   const phase = on ? active.phase : notes?.[tabId];
   let text = SUBTITLES[phase] ?? "";
+  let action = on ? "" : (ACTIONS[phase] ?? "");
   if (on && (phase === "listening" || phase === "idle") && Number.isFinite(active.preparedMs)) {
     text = `播放器缓冲 · 已准备到 ${clock(active.preparedMs)}`;
   }
+  if (!on && !phase) {
+    text = active ? "字幕正在另一个标签页继续；播放此页视频后会自动切换过来" : "播放视频后自动开启字幕（静音的视频除外）";
+    action = "立即开启";
+  }
   return {
     on,
-    button: on ? "关闭字幕" : "开启字幕",
+    button: "关闭字幕",
     text,
-    action: on ? (ACTIONS[phase] ?? "") : "",
+    action,
     behind: on && Boolean(active.behind),
     warning: on && active.noTranslate ? "翻译无法启动，只显示原文" : "",
   };

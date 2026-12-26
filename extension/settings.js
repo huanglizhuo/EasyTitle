@@ -12,6 +12,7 @@ globalThis.EasySettings = (() => {
   ];
   // key: [default, allowed values or [min, max]]
   const FIELDS = {
+    enabled: [true, [true, false]], // the popup's main button, not in the form
     source: ["auto", SOURCES.map(([code]) => code)],
     target: ["zh", TARGETS.map(([code]) => code)],
     mode: ["bilingual", ["bilingual", "translation", "original"]],

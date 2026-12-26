@@ -91,7 +91,7 @@ EasyTitle.app/Contents/MacOS/easytitle-host
 
 ### 3.2 生命周期
 
-- 扩展在用户点「开启字幕」或打开面板时调用 `connectNative`。连接存在期间，service worker 不会因空闲被关闭。
+- 扩展在字幕会话即将开始或打开面板时调用 `connectNative`。未安装、版本不匹配或被占用时，自动开始不会反复重连，由用户在面板中重试。连接存在期间，service worker 不会因空闲被关闭。
 - 没有会话 5 分钟后，host 自行退出，`llama-server` 一并退出。
 - stdin 读到 EOF 时，host 立即取消任务、终止并回收全部子进程。
 - host 被强制结束时，`llama-server` 可能残留。host 在 `llama-server` 启动时（加载模型之前）就把 PID 与可执行文件路径写入 `data_dir()/web-host.pid`，下次启动时核对路径一致后清理。
@@ -162,7 +162,7 @@ extension/              可直接「加载已解压」，无构建步骤
 规则：
 
 - 有独立音频缓冲时只取音频；只有音视频合并的缓冲时才取它。
-- 每个缓冲保留初始化段和最近 16MB 数据，供用户中途开启时回放。未开启字幕时，数据不离开 MAIN world。
+- 每个缓冲保留初始化段和最近 16MB 数据，供中途开始或切回标签页时回放。没有字幕会话时，数据不离开 MAIN world。
 - 淘汰旧数据时必须从完整分片的边界开始保留。append 可能被任意切分，因此按内容查找边界：WebM 找 Cluster 并核对其 Timestamp，MP4 找 `moof` 并核对 `mfhd` 与后续 box。找不到时，从开启时刻的下一个完整分片开始。
 - `mode === "sequence"` 或 `srcObject` 为 `MediaSourceHandle`（播放器在 Worker 中运行）时，不截取，转标签页声音。
 - `encrypted` 事件或 `video.mediaKeys` 非空时，报告 `DRM`，停止截取并丢弃已保留的数据。`encrypted` 在初始化段写入之后才触发，`mediaKeys` 更早，两者都要检查。
@@ -175,7 +175,8 @@ MAIN world 与页面共享环境，页面可以伪造这些消息。下游一律
 - 用 `video.currentSrc` 与 `hook.js` 上报的 blob 地址匹配，只发送当前视频的数据。这同时排除广告与预加载视频使用的其他 `MediaSource`。
 - 直接读取 `video.currentTime`，不做时钟推算。
 - `play`、`pause`、`seeking`、`ratechange` 时立即上报播放状态，播放中每秒上报一次，用于安排识别先后。
-- `currentSrc` 变化、`emptied` 或页面内跳转时，结束旧会话。若用户开启过字幕，对同一标签页的新视频自动开始新会话。
+- `currentSrc` 变化、`emptied` 或页面内跳转时，结束旧会话。随后最多 10 秒内，对同一标签页的新视频自动开始新会话。
+- 视频开始播放时，向 `background.js` 发送 `playing` 提示。提示只触发一次检查，当前标签页由 `background.js` 自己查询。封闭 Shadow DOM 中的媒体事件传不到 `document`，由 `tabs.onUpdated` 的 `audible` 补上。
 - 多个 frame 都有视频时，由 `background.js` 选择可见面积最大、正在播放的一个。
 
 ### 4.4 数据转发
@@ -412,7 +413,7 @@ App 选择 nano 时，把 `ensure_asr` 返回的路径放入 `Job.asr_model`。�
 |---|---|
 | 其他扩展或网页调用 host | 浏览器只允许 `allowed_origins` 中的扩展连接；网页无法直接使用 Native Messaging |
 | 网页伪造声音数据 | FFmpeg 只允许 `pipe` 协议和两种容器；限制单条大小、总量与会话时长；解析失败只结束该数据流 |
-| 网页伪造开启请求 | 只有扩展面板能开始会话，内容脚本不能 |
+| 网页诱导开启 | 字幕默认开启，网页自动播放有声视频即可开始会话。只有当前标签页能开始，同时只有一个会话；总开关、立即开启与模型下载只能由扩展面板操作 |
 | 借直链访问内网或本地文件 | §6.6 |
 | Cookie 泄露 | 扩展不申请权限，协议中没有 Cookie 字段 |
 | 字幕文本注入页面 | 只用 `textContent` |

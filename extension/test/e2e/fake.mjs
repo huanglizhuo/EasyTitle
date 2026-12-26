@@ -141,14 +141,19 @@ async function open(name, { control = {}, installed = true, video = "dark", conn
   const boxOf = (selector) =>
     isolated(`chrome.dom.openOrClosedShadowRoot(document.querySelector('[popover]')).querySelector('${selector}').getBoundingClientRect().toJSON()`);
 
+  // A paused video does not start by itself.
+  const offered = () =>
+    until(`${name}: start offered`, () => ui("!document.getElementById('action').hidden && document.getElementById('action').textContent === '立即开启'"));
+
   async function start() {
     await openPopup();
-    await click("toggle");
+    await offered();
+    await click("action");
     await until("session", async () => sent("start").length > 0 && (await isolated("Boolean(EasyContent.current())")));
     await page.evaluate("document.querySelector('video').currentTime = 5");
   }
 
-  return { browser, write, openPopup, closePopup, ui, click, says, choose, shot, pageShot, sent, push, shows, overlay, boxOf, start, page };
+  return { browser, offered, write, openPopup, closePopup, ui, click, says, choose, shot, pageShot, sent, push, shows, overlay, boxOf, start, page };
 }
 
 const CUE = { startMs: 0, endMs: 30000, text: "The mountains in this region are covered with snow all year round." };
@@ -174,7 +179,12 @@ const cases = {
     await tab.openPopup();
     await tab.says("需要下载模型（4.22 GB）");
     await tab.says("只在本机处理；请只对有权观看的内容使用");
-    assert.equal(await tab.ui("document.getElementById('toggle').disabled"), true);
+    // The switch stays usable, but asking to start gets nothing without the models.
+    assert.equal(await tab.ui("document.getElementById('toggle').disabled"), false);
+    await tab.offered();
+    await tab.click("action");
+    await sleep(1000);
+    assert.equal(tab.sent("start").length, 0, "no session without models");
     await tab.shot("2-needs-models");
     await tab.choose("mode", "original");
     await tab.says("需要下载模型（2.31 GB）");
@@ -206,7 +216,8 @@ const cases = {
     await tab.says("正在下载模型");
     assert.ok((await value()) > before, "progress went on while the panel was closed");
     assert.equal(await tab.ui("document.getElementById('notice').hidden"), true, "the notice shows once");
-    await until("downloaded", () => tab.ui("document.getElementById('models').hidden && !document.getElementById('toggle').disabled"), 15000);
+    await until("downloaded", () => tab.ui("document.getElementById('models').hidden"), 15000);
+    await tab.offered();
     await tab.shot("4-ready");
     assert.deepEqual(tab.sent("models").filter((m) => m.action === "download").length, 6, "one per click");
     assert.equal(tab.sent("models").filter((m) => m.action === "cancel").length, 1);
@@ -252,7 +263,8 @@ const cases = {
     await tab.shows(CUE.text, TRANSLATED.translation);
 
     tab.push({ type: "error", code: "ENGINE_FAILED", retryable: false });
-    await tab.says("字幕已中断，请重新开启");
+    await tab.says("字幕已中断");
+    await tab.says("重新开启");
     await tab.shot("6-error-engine");
   },
 

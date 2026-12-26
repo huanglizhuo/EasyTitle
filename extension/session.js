@@ -1,23 +1,26 @@
-// The one subtitle session: which tab is on, which frame's video it follows, what the host was told.
+// The one subtitle session: which tab it follows, which frame's video, what the host was told.
 import "./pick.js";
 
 const FATAL = { MODEL_MISSING: "model", UNSUPPORTED_MEDIA: "unsupported", ENGINE_FAILED: "engine" };
+const PAUSE_MS = 5 * 60 * 1000;
 
 export function createSessions(env) {
-  let active = null; // {tabId, phase, session, port, config, preparedMs, behind, language, noTranslate, plain}
-  let collecting = null; // {tabId, list}
-  const notes = new Map(); // tabId -> why it was switched off
+  let active = null; // {tabId, phase, session, port, config, preparedMs, behind, language, noTranslate, plain, pausedAt}
+  let current = null; // the tab the user is looking at
+  const looking = new Map(); // tabId -> {list, force, done} while its frames answer
+  const notes = new Map(); // tabId -> why it has no subtitles
 
-  function stop(tellContent = true) {
+  function stop(tellContent = true, problem) {
     if (!active?.session) return;
     env.send({ type: "stop", session: active.session });
-    if (tellContent) active.port.postMessage({ type: "end" });
+    if (tellContent) active.port.postMessage(problem ? { type: "end", problem } : { type: "end" });
     active.session = active.port = null;
   }
 
-  function off(reason) {
+  function end(reason) {
     if (!active) return;
-    stop();
+    // The page remembers these two, or the same video would be restarted in a loop.
+    stop(true, reason === "engine" || reason === "unsupported" ? reason : undefined);
     if (reason) notes.set(active.tabId, reason);
     active = null;
     env.changed();
@@ -55,34 +58,74 @@ export function createSessions(env) {
     display();
   }
 
-  async function probe() {
-    if (!active || active.session || collecting) return;
-    const target = active;
-    const list = [];
-    collecting = { tabId: target.tabId, list };
-    const reachable = await env.probe(target.tabId);
+  const searching = (tabId) => active?.tabId === tabId && !active.session;
+
+  function look(tabId, force) {
+    const running = looking.get(tabId);
+    if (running) {
+      running.force ||= force;
+      return running.done;
+    }
+    const entry = { list: [], force };
+    looking.set(tabId, entry);
+    return (entry.done = collect(tabId, entry));
+  }
+
+  async function collect(tabId, entry) {
+    const reachable = await env.probe(tabId);
     if (reachable) await env.wait(250);
     await env.loaded;
-    collecting = null;
-    const chosen = active === target ? EasyPick.video(list) : null;
-    for (const other of list) if (other !== chosen) other.port.disconnect();
-    if (active !== target) return probe();
-    if (!chosen) return set(reachable ? "novideo" : "reload");
-    if (chosen.problem) {
-      chosen.port.disconnect();
-      return set(chosen.problem);
+    looking.delete(tabId);
+    const used = begin(tabId, reachable, entry);
+    for (const other of entry.list) if (other !== used) other.port.disconnect();
+    env.changed();
+  }
+
+  // Returns the candidate that now has the session, if any. Another tab's session is only
+  // stopped once this one can really start.
+  function begin(tabId, reachable, { list, force }) {
+    const { enabled, asr, source, target, mode } = env.settings();
+    if (!enabled || (tabId !== current && !searching(tabId))) return;
+    notes.delete(tabId);
+    if (!reachable) return void notes.set(tabId, "reload");
+    const chosen = EasyPick.video(list);
+    if (!chosen) return void (force && notes.set(tabId, "novideo"));
+    // Muted autoplay previews must not load the engines.
+    if (!force && !chosen.loud) return;
+    const retry = force && chosen.problem === "engine";
+    const problem = (!retry && chosen.problem) || (env.missing(asr, mode) && "model");
+    if (problem) {
+      notes.set(tabId, problem);
+      if (searching(tabId)) active = null;
+      return;
     }
-    active.session = env.uuid();
-    active.port = chosen.port;
-    const { asr, source, target: into, mode } = env.settings();
-    Object.assign(active, { config: { asr, source, target: into, mode }, language: null, noTranslate: false, plain: false });
-    env.send({ type: "start", session: active.session, source, target: into, mode, asr, durationMs: chosen.durationMs });
+    // Before the new session exists: connecting drops the old host, and with it any session.
+    if (!env.host(force)) return;
+    end();
+    active = { tabId, phase: "waiting", preparedMs: null, behind: false, session: env.uuid(), port: chosen.port };
+    Object.assign(active, { config: { asr, source, target, mode }, language: null, noTranslate: false, plain: false, pausedAt: null });
+    env.send({ type: "start", session: active.session, source, target, mode, asr, durationMs: chosen.durationMs });
     chosen.port.postMessage({ type: "start" });
-    set("waiting");
+    return chosen;
+  }
+
+  // The video went away; its tab may be in the background with a playlist moving on.
+  async function lost() {
+    stop(false);
+    set("searching");
+    const mine = active;
+    for (let attempt = 0; attempt < 10; attempt++) {
+      if (attempt) await env.wait(1000);
+      if (active !== mine) return;
+      await look(mine.tabId, false);
+    }
+    if (active !== mine) return;
+    notes.delete(mine.tabId);
+    active = null;
+    env.changed();
   }
 
   return {
-    probe,
     sync,
     state: () => ({
       active: active && {
@@ -94,22 +137,27 @@ export function createSessions(env) {
       },
       notes: Object.fromEntries(notes),
     }),
-    enable(tabId) {
-      if (active?.tabId === tabId) return;
-      off("moved");
-      notes.delete(tabId);
-      active = { tabId, phase: "searching", session: null, port: null };
-      env.changed();
-      return probe();
+    follow(tabId, force = false) {
+      current = tabId;
+      if (tabId === null || (active?.tabId === tabId && active.session)) return;
+      return look(tabId, force);
     },
-    disable(tabId) {
+    off() {
+      end();
+      notes.clear();
+      env.changed();
+    },
+    close(tabId) {
+      if (current === tabId) current = null;
       notes.delete(tabId);
-      if (active?.tabId === tabId) off();
+      if (active?.tabId === tabId) end();
       else env.changed();
     },
     candidate(port, msg) {
-      if (port.sender.tab.id !== collecting?.tabId) return port.disconnect();
-      collecting.list.push({ port, area: msg.area, playing: msg.playing, problem: msg.problem, durationMs: msg.durationMs });
+      const entry = looking.get(port.sender.tab.id);
+      if (!entry) return port.disconnect();
+      const { area, playing, loud, problem, durationMs } = msg;
+      entry.list.push({ port, area, playing, loud, problem, durationMs });
     },
     fromContent(port, msg) {
       if (port !== active?.port) return;
@@ -120,25 +168,27 @@ export function createSessions(env) {
       } else if (msg.type === "playback") {
         const { mediaMs, rate, paused } = msg;
         env.send({ type: "playback", session, mediaMs, rate, paused });
+        if (!paused) active.pausedAt = null;
+        // A forgotten tab must not keep the engines in memory all day; pressing play starts again.
+        else if (env.now() - (active.pausedAt ??= env.now()) >= PAUSE_MS) end();
       } else if (msg.type === "gone") {
-        stop(false);
-        set("searching");
+        lost();
       } else if (msg.type === "problem") {
         stop(false);
-        set(msg.problem);
+        end(msg.problem);
       }
     },
     contentGone(port) {
-      const at = collecting?.list.findIndex((c) => c.port === port) ?? -1;
-      if (at >= 0) collecting.list.splice(at, 1);
-      if (port !== active?.port) return;
-      stop(false);
-      set("searching");
+      for (const { list } of looking.values()) {
+        const at = list.findIndex((c) => c.port === port);
+        if (at >= 0) list.splice(at, 1);
+      }
+      if (port === active?.port) lost();
     },
     fromHost(msg) {
       if (!active || (msg.session !== undefined && msg.session !== active.session)) return;
       if (msg.type === "error") {
-        if (FATAL[msg.code]) off(FATAL[msg.code]);
+        if (FATAL[msg.code]) end(FATAL[msg.code]);
         else if (msg.code === "TRANSLATE_FAILED" && active.session) {
           active.noTranslate = true;
           display();
@@ -156,7 +206,7 @@ export function createSessions(env) {
       else if (msg.type === "resend") active.port.postMessage({ type: "replay" });
     },
     hostGone() {
-      off("host");
+      end(active?.session ? "host" : undefined);
     },
   };
 }

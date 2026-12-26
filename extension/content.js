@@ -17,6 +17,13 @@
     if (event.target instanceof HTMLMediaElement) encrypted.set(event.target, event.target.currentSrc);
   };
   document.addEventListener("encrypted", onEncrypted, true);
+  document.addEventListener("playing", (event) => {
+    if (!(event.target instanceof HTMLVideoElement) || run?.video === event.target) return;
+    // Scripts orphaned by an extension reload throw or reject here.
+    try {
+      chrome.runtime.sendMessage({ type: "playing" }).catch(() => {});
+    } catch {}
+  }, true);
 
   function videos(root, out = []) {
     for (const element of root.querySelectorAll("*")) {
@@ -34,10 +41,12 @@
     const height = Math.min(r.bottom, innerHeight) - Math.max(r.top, 0);
     const visible =
       (video.currentSrc || video.srcObject) && video.checkVisibility({ opacityProperty: true, visibilityProperty: true });
+    const playing = !video.paused && !video.ended;
     return {
       video,
       area: visible ? Math.max(0, width) * Math.max(0, height) : 0,
-      playing: !video.paused && !video.ended,
+      playing,
+      loud: playing && !video.muted && video.volume > 0,
     };
   }
 
@@ -95,7 +104,7 @@
     // Another video took over.
     if (video.paused) {
       const other = best();
-      if (other?.playing && other.video !== video) return leave({ type: "gone" });
+      if (other?.loud && other.video !== video) return leave({ type: "gone" });
     }
     playback();
   }
@@ -139,22 +148,28 @@
     if (run) return;
     const found = best();
     if (!found) return;
-    const { video, area, playing } = found;
+    const { video, area, playing, loud } = found;
     const src = video.currentSrc;
     const port = chrome.runtime.connect({ name: "video" });
     port.onMessage.addListener((message) => {
-      if (message.type === "start") begin(port, video, src);
+      if (message.type === "start") {
+        refused.delete(video); // a retry after an engine failure
+        begin(port, video, src);
+      }
       else if (run?.port !== port) return;
       else if (message.type === "cues") run.overlay.update(message.from, message.to, message.cues);
       else if (message.type === "display") run.overlay.plain(message.plain);
       else if (message.type === "replay") toHook({ cmd: "capture", url: run.src });
-      else if (message.type === "end") finish();
+      else if (message.type === "end") {
+        if (message.problem) refused.set(run.video, [run.src, message.problem]);
+        finish();
+      }
     });
     port.onDisconnect.addListener(() => {
       if (run?.port === port) finish();
     });
     const durationMs = Number.isFinite(video.duration) ? Math.round(video.duration * 1000) : undefined;
-    port.postMessage({ type: "candidate", area, playing, problem: problemOf(video), durationMs });
+    port.postMessage({ type: "candidate", area, playing, loud, problem: problemOf(video), durationMs });
   });
 
   // Read by the end-to-end test through the debugger; the page cannot see this world.

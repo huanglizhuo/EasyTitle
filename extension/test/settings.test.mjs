@@ -18,9 +18,11 @@ test("language lists match tr_core", () => {
 
 test("stored settings are validated field by field", () => {
   assert.deepEqual(defaults, {
-    source: "auto", target: "zh", mode: "bilingual", asr: "2b",
+    enabled: true, source: "auto", target: "zh", mode: "bilingual", asr: "2b",
     size: "medium", order: "translation", transparency: 30, position: 0,
   });
+  assert.equal(EasySettings.valid({ enabled: false }).enabled, false);
+  assert.equal(EasySettings.valid({ enabled: 0 }).enabled, true);
   for (const junk of [undefined, null, "x", 5, []]) assert.deepEqual(EasySettings.valid(junk), defaults);
   const bad = { source: "xx", target: "auto", mode: "both", asr: "7b", size: 3, order: "", transparency: 101, position: "10", extra: 1 };
   assert.deepEqual(EasySettings.valid(bad), defaults);

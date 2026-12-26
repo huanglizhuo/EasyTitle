@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { fromMessage, fromDisconnect, view } from "../status.js";
+import { fromMessage, fromDisconnect, view, subtitleView } from "../status.js";
 
 const connecting = { state: "connecting" };
 const connected = fromMessage(connecting, { type: "hello", protocol: 1, hostVersion: "0.1.0" });
@@ -49,4 +49,33 @@ test("idle exit after hello is not presented as a failure", () => {
 
 test("unrelated messages keep the status", () => {
   assert.equal(fromMessage(connected, { type: "models" }), connected);
+});
+
+test("the switch is off: only the button to turn it on", () => {
+  const state = { active: { tabId: 1, phase: "idle" }, notes: { 1: "engine" } };
+  const { on, button, text, action } = subtitleView(state, 1, false);
+  assert.deepEqual([on, button, text, action], [false, "开启字幕", "", ""]);
+});
+
+test("why a tab has no subtitles, and what can be done about it", () => {
+  const show = (state) => {
+    const { on, button, text, action } = subtitleView(state, 1, true);
+    assert.deepEqual([on, button], [false, "关闭字幕"]);
+    return [text, action];
+  };
+  for (const [note, text, action] of [
+    ["novideo", "请先播放视频", "重新检测"],
+    ["reload", "刷新页面后可提前生成字幕", "刷新"],
+    ["engine", "字幕已中断", "重新开启"],
+    ["host", "字幕已中断", "重新开启"],
+    ["drm", "该视频受版权保护，无法生成字幕", ""],
+    ["unsupported", "当前视频暂不支持生成字幕", ""],
+    ["model", "需要下载模型", ""],
+  ]) {
+    assert.deepEqual(show({ active: { tabId: 2, phase: "idle" }, notes: { 1: note } }), [text, action]);
+  }
+  assert.deepEqual(show({ active: null, notes: {} }), ["播放视频后自动开启字幕（静音的视频除外）", "立即开启"]);
+  assert.deepEqual(show(undefined), ["播放视频后自动开启字幕（静音的视频除外）", "立即开启"]);
+  assert.deepEqual(show({ active: { tabId: 2, phase: "searching" } }), ["字幕正在另一个标签页继续；播放此页视频后会自动切换过来", "立即开启"]);
+  assert.equal(subtitleView({ active: { tabId: 1, phase: "searching" } }, 1, true).text, "正在查找视频…");
 });
